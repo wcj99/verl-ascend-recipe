@@ -11,7 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from .qwen3_5 import Qwen3_5ForConditionalGeneration
-from .qwen3_5_moe import Qwen3_5MoeForConditionalGeneration
+from importlib import import_module
 
-__all__ = ['Qwen3_5ForConditionalGeneration', 'Qwen3_5MoeForConditionalGeneration']
+_MODELS = {
+    "Qwen3_5ForConditionalGeneration": ".qwen3_5",
+    "Qwen3_5MoeForConditionalGeneration": ".qwen3_5_moe",
+    "Qwen4MoeForConditionalGeneration": ".qwen4_moe",
+}
+
+__all__ = list(_MODELS)
+
+
+def __getattr__(name: str) -> type:
+    """Load the requested architecture and its version-specific dependencies."""
+    if name not in _MODELS:
+        raise AttributeError(name)
+    return getattr(import_module(_MODELS[name], __name__), name)
