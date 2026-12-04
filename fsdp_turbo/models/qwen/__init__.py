@@ -11,19 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from importlib import import_module
+from typing import TYPE_CHECKING
 
-_MODELS = {
-    "Qwen3_5ForConditionalGeneration": ".qwen3_5",
-    "Qwen3_5MoeForConditionalGeneration": ".qwen3_5_moe",
-    "Qwen4MoeForConditionalGeneration": ".qwen4_moe",
-}
+from fsdp_turbo import models
 
-__all__ = list(_MODELS)
+if TYPE_CHECKING:
+    from .qwen3_5 import Qwen3_5ForConditionalGeneration
+    from .qwen3_5_moe import Qwen3_5MoeForConditionalGeneration
+    from .qwen4_moe import Qwen4MoeForConditionalGeneration
+
+__all__ = ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration", "Qwen4MoeForConditionalGeneration"]
 
 
 def __getattr__(name: str) -> type:
-    """Load the requested architecture and its version-specific dependencies."""
-    if name not in _MODELS:
+    if name not in __all__:
         raise AttributeError(name)
-    return getattr(import_module(_MODELS[name], __name__), name)
+    return getattr(models, name)

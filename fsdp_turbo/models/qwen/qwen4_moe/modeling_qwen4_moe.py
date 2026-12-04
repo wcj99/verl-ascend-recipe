@@ -33,7 +33,11 @@ from transformers.integrations import (
     use_kernelized_func,
 )
 from transformers.integrations.accelerate import force_accelerate_hooks
-from transformers.masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
+from transformers.masking_utils import (
+    build_attention_mask_from_topk,
+    create_compression_mask,
+    create_recurrent_attention_mask,
+)
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
@@ -61,7 +65,11 @@ from transformers.vision_utils import (
     get_vision_interpolation_indices_and_weights,
     get_vision_position_ids,
 )
-from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeConfig, Qwen4MoeTextConfig, Qwen4MoeVisionConfig
+from transformers.models.qwen4_moe.configuration_qwen4_moe import (
+    Qwen4MoeConfig,
+    Qwen4MoeTextConfig,
+    Qwen4MoeVisionConfig,
+)
 
 
 logger = logging.get_logger(__name__)
@@ -367,7 +375,7 @@ def torch_chunk_gated_delta_rule(
 
     # Discard the final state if not requested
     last_recurrent_state = None if not output_final_state else last_recurrent_state
-    # Reshape the output to the orignal shape: flatten the chunk dimension, then drop padding
+    # Reshape the output to the original shape: flatten the chunk dimension, then drop padding
     core_attn_out = core_attn_out.reshape(padded_output_shape)
     core_attn_out = core_attn_out[:, :, :sequence_length]
     # Convert back to the original shape [batch_size, sequence_length, num_v_heads, v_head_dim] and dtype
@@ -389,7 +397,8 @@ def torch_recurrent_gated_delta_rule(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Computes linear attention using the gated delta rule, by iterating over each token in the sequence dimension.
     Same args and return value as torch_chunk_gated_delta_rule, except for `chunk_size` because the sequence dim is not
-    chunked."""
+    chunked.
+    """
     initial_dtype = query.dtype
     batch_size, sequence_length, num_k_heads, k_head_dim = key.shape
     num_v_heads, v_head_dim = value.shape[-2:]
@@ -573,7 +582,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
             )
             # Cannot be more than the number of tokens
             num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
-            # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
+            # Split the inputs to retain the last num_intermediate_recurrent_states.
             effective_sequence_length = seq_len - num_intermediate_recurrent_states
             chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
             chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
@@ -939,7 +948,7 @@ class Qwen4MoeTextPLELayer(nn.Module):
     def _short_conv(
         self, hidden_states: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
-        # TODO: Add integration into the decode path (`update_conv1d`) so we can remove this private wrapper
+        # Cached calls prepend convolution state before computing the new output.
         seq_len = hidden_states.shape[1]
         hidden_states = hidden_states.transpose(1, 2)
         weight = self.conv1d.weight.squeeze(1)
@@ -1539,9 +1548,7 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         if self.ple is not None:
-            hidden_states = hidden_states + self.ple(
-                hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs
-            )
+            hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
 
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
         if self.layer_type == "linear_attention":
@@ -2341,9 +2348,7 @@ class Qwen4MoeModel(Qwen4MoePreTrainedModel):
         ple_input_ids = None
         if self.config.text_config.ple_layer_ids:
             # If we do not have input_ids but have ple, we need to revert the embeddings to find back the ids
-            ple_input_ids = (
-                input_ids if input_ids is not None else self.language_model.reverse_embedding(inputs_embeds)
-            )
+            ple_input_ids = input_ids if input_ids is not None else self.language_model.reverse_embedding(inputs_embeds)
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
@@ -2442,6 +2447,7 @@ def load_balancing_loss_func(
     router_prob_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
     total_rows = 0.0
 
+    flat_mask = None
     if attention_mask is not None:
         # The same flat mask applies to every layer's [batch_size * sequence_length] rows.
         flat_mask = attention_mask.reshape(-1).to(device=compute_device, dtype=torch.float32)
@@ -2449,7 +2455,7 @@ def load_balancing_loss_func(
     for layer_gate in gate_logits:
         routing_weights = torch.nn.functional.softmax(layer_gate.to(compute_device), dim=-1)
         _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
-        if attention_mask is None:
+        if flat_mask is None:
             # Count top-k assignments with fixed bounds to avoid a device-to-host sync.
             tokens_per_expert_sum = tokens_per_expert_sum + torch.histc(
                 selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
@@ -2709,7 +2715,8 @@ class Qwen4MoeForConditionalGeneration(Qwen4MoePreTrainedModel, GenerationMixin)
                     loss.device
                 )  # make sure to reside in the same device
 
-        return Qwen4MoeCausalLMOutputWithPast(
+        # The Transformers base dataclass supplies the constructor fields.
+        return Qwen4MoeCausalLMOutputWithPast(  # pylint: disable=unexpected-keyword-arg
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
