@@ -25,7 +25,8 @@ from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, uses_hybrid_cp_zigzag_
 from fsdp_turbo.ops.indexer_kl_metric import collect_indexer_kl_metrics
 from fsdp_turbo.utils.dtype import get_dtype
 from fsdp_turbo.utils.log import set_log_level, print_rank
-from fsdp_turbo.training.checkpoint import Checkpointer
+from fsdp_turbo.training.checkpoint import Checkpointer, dataset_fingerprint, length_balanced_sampler_fingerprint
+from fsdp_turbo.training.dataset.length_balanced_sampler import LengthBalancedDistributedSampler
 from fsdp_turbo.training.monitor import Monitor
 
 logger = logging.getLogger(__name__)
@@ -193,8 +194,8 @@ class BaseTrainer:
         self._ckpt_manager = self.build_checkpointer()
         self._monitor = self.build_monitor()
 
-    def train(self, resume_from_checkpoint: Optional[str] = None):
-        """Main training loop."""
+    def train(self, resume_from_checkpoint: Optional[str] = None) -> None:
+        """Train the model, optionally restoring progress from a checkpoint."""
         print_rank(logger.info, "\n" + str(self.config))
 
         self._prepare_training(resume_from_checkpoint)
@@ -208,8 +209,10 @@ class BaseTrainer:
 
         with self._create_profiler() as prof:
             # Compute start epoch and skip batches from consumed_samples.
+            sampler = getattr(self.dataloader, "sampler", None)
+            length_balanced = isinstance(sampler, LengthBalancedDistributedSampler)
             dataset_size = len(self.dataloader.dataset) if self.dataloader is not None else 0
-            samples_per_epoch = dataset_size if dataset_size > 0 else 0
+            samples_per_epoch = len(sampler) if length_balanced else dataset_size
             if self._consumed_samples > 0 and samples_per_epoch > 0:
                 start_epoch = self._consumed_samples // samples_per_epoch
                 skip_batches = (self._consumed_samples % samples_per_epoch) // self.config.data.batch_size
@@ -253,7 +256,9 @@ class BaseTrainer:
                         self._accumulated_losses["aux_loss"].append(aux_loss.detach())
 
                     # Track how many samples have been processed.
-                    if isinstance(batch, dict):
+                    if length_balanced:
+                        batch_size = min(sampler.batch_size, samples_per_epoch - step * sampler.batch_size)
+                    elif isinstance(batch, dict):
                         batch_size = next(
                             (v.shape[0] for v in batch.values() if isinstance(v, torch.Tensor)),
                             1,
@@ -520,24 +525,21 @@ class BaseTrainer:
             print_rank(logger.warning, "Model is None, skipping optimizer build.")
             return None
         print_rank(logger.info, "> Building Optimizer...")
-        from fsdp_turbo.quantization.cache import hook_optimizer_step
         from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
 
-        optimizer = create_optimizer(
+        return create_optimizer(
             self.model,
             config=self.config.optimizer,
             ep_size=self.config.distributed.expert_parallel_size,
             dram_pool=self.config.dram_pool,
+            configure_legacy_optimizer=self._attach_optimizer_hooks,
         )
-        # Training hooks are for the legacy optimizer_type path only: named optimizers
-        # and a vocabulary-only model's bare sparse optimizer are returned unhooked.
-        if self.config.optimizer.optimizers or all(hasattr(param, "_vp_row_grad") for param in self.model.parameters()):
-            return optimizer
-        # Training hooks belong to the dense optimizer behind VocabOptimizer.
-        dense = getattr(optimizer, "dense", optimizer)
-        hook_optimizer_step(self.model, dense)
-        self._register_optimizer_states_prefetch(dense)
-        return optimizer
+
+    def _attach_optimizer_hooks(self, optimizer: torch.optim.Optimizer) -> None:
+        from fsdp_turbo.quantization.cache import hook_optimizer_step
+
+        hook_optimizer_step(self.model, optimizer)
+        self._register_optimizer_states_prefetch(optimizer)
 
     def _register_optimizer_states_prefetch(self, optimizer):
         """Trigger optimizer states prefetch on the backward pre-hook of a configured layer."""
@@ -730,12 +732,14 @@ class BaseTrainer:
             # Only AdamWSwap handles device-resident grads with host params
             # (it uploads both); any other optimizer would fail with params on
             # host and grads on device.
-            if isinstance(self.optimizer, AdamWSwap):
+            dense_optimizer = getattr(self.optimizer, "dense_optimizer", self.optimizer)
+            if isinstance(dense_optimizer, AdamWSwap):
                 keep_on_device = True
             else:
-                logger.warning(
+                print_rank(
+                    logger.warning,
                     "optimizer.clip_grad_keep_on_device=True is ignored because the "
-                    "optimizer is not AdamWSwap; falling back to host gradient write-back."
+                    "optimizer is not AdamWSwap; falling back to host gradient write-back.",
                 )
 
         return clip_grad_norm(
@@ -787,13 +791,20 @@ class BaseTrainer:
                 self.lr_scheduler,
                 strict=self.config.checkpoint.strict,
             )
-            # Restore global_step only if the dataset hasn't changed.
+            # The final fingerprint component is batch size. Check the sampler
+            # for the same data source even when that component has changed.
             saved_fp = ckpt_info.get("dataset_fingerprint", "")
-            current_fp = None
-            if self.config is not None and self.config.data is not None:
-                from fsdp_turbo.training.checkpoint import dataset_fingerprint
-
-                current_fp = dataset_fingerprint(self.config.data)
+            current_fp = dataset_fingerprint(self.config.data)
+            if saved_fp and current_fp and saved_fp.rsplit("|", 1)[0] == current_fp.rsplit("|", 1)[0]:
+                saved_sampler = ckpt_info.get("length_balanced_sampler_fingerprint", "")
+                current_sampler = length_balanced_sampler_fingerprint(self.config.data, self.dataloader)
+                if saved_sampler != current_sampler:
+                    raise ValueError(
+                        "Checkpoint length-balanced sampler mismatch. Resume with the same ordered dataset, sampler "
+                        "settings and data mesh from a checkpoint that records them. "
+                        f"Saved settings are {saved_sampler or 'unrecorded or disabled'}. "
+                        f"Current settings are {current_sampler or 'disabled'}."
+                    )
 
             if saved_fp and saved_fp == current_fp:
                 self._global_step = ckpt_info.get("global_step", 0)

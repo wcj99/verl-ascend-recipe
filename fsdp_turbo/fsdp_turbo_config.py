@@ -25,6 +25,7 @@ import yaml
 
 from fsdp_turbo.memory.memfabric_adapter.config import DramPoolConfig, DramRegionConfig
 from fsdp_turbo.utils.dtype import get_dtype
+from fsdp_turbo.utils.env import get_world_size
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 
@@ -33,7 +34,8 @@ from fsdp_turbo.memory.op_replay.op_replay import OpReplayScopeConfig
 from fsdp_turbo.memory.swap.swap_manager import SwapPlanConfig
 from fsdp_turbo.memory.swap.quantizer import QUANTIZERS, Fp8BlockwiseQuantizer
 from fsdp_turbo.ops.quantize import fp8_payload_quant_supported
-from fsdp_turbo.ops.registry import Backend, validate_op_backends
+from fsdp_turbo.ops.registry import BACKEND_PRIORITY
+from fsdp_turbo.ops.config import OpsConfig, OpsPolicyConfig
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,6 @@ class ModelConfig:
     num_hidden_layers: Optional[int] = None
     engram_storage_backend: Optional[Literal["host_offload", "elastic_buffer"]] = None
     use_sparse_flash_attn: bool = False
-    use_fused_lightning_indexer: bool = False
     use_fused_lightning_indexer_loss: bool = False
     # DSA indexer KL-loss coefficient (GLM-5.2); 0 disables the indexer loss.
     indexer_loss_coeff: float = 0.0
@@ -68,8 +69,6 @@ class ModelConfig:
     # npu_fusion_attention; 0 keeps the bit-exact eager path.
     npu_fused_attention: bool = True
     use_fused_clipped_swiglu: bool = False
-    # Select the Engram gate backend; eager keeps the reference implementation.
-    engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager"
     # DeepSeek-V4.1 head projection precision; cross entropy remains FP32.
     head_compute_dtype: Literal["fp32", "bf16"] = "fp32"
     attn_implementation: str = 'eager'
@@ -311,6 +310,8 @@ class DataConfig:
     # ``error`` rejects an oversized document, ``skip`` leaves it out of the plan,
     # ``truncate`` cuts it to ``max_seq_length``.
     pack_oversized_policy: Literal["error", "skip", "truncate"] = "error"
+    balance_sample_lengths: bool = False
+    sample_length_column: Optional[str] = None
 
 
 @dataclass
@@ -716,7 +717,7 @@ class FSDPTurboConfig:
     # Shared remote-memory-pool (ralloc) connection detail used when any
     # feature's ``backend`` switch is 'bigmemory'.
     dram_pool: DramPoolConfig = field(default_factory=DramPoolConfig)
-    ops: Dict[str, Backend | None] = field(default_factory=dict)
+    ops: OpsConfig = field(default_factory=OpsConfig)
 
     def __post_init__(self):
         if not isinstance(self.distributed.split_com_groups, bool):
@@ -816,7 +817,22 @@ class FSDPTurboConfig:
 
     def validate_ops_config(self) -> None:
         """Validate top-level per-operator backend selections."""
-        validate_op_backends(self.ops)
+        if isinstance(self.ops, dict):
+            self.ops = OpsConfig(**dict(self.ops))
+        if not isinstance(self.ops, OpsConfig):
+            raise ValueError("ops must be an OpsConfig or YAML mapping.")
+        names = {item.name for item in fields(OpsConfig)} - {"config"}
+        for name in names:
+            backend = getattr(self.ops, name)
+            if backend is not None and backend not in BACKEND_PRIORITY:
+                raise ValueError(f"ops.{name} must be one of {BACKEND_PRIORITY} or null.")
+        if isinstance(self.ops.config, dict):
+            self.ops.config = OpsPolicyConfig(**dict(self.ops.config))
+        if not isinstance(self.ops.config, OpsPolicyConfig):
+            raise ValueError("ops.config must be an OpsPolicyConfig or YAML mapping.")
+        enabled = self.ops.config.enable_fallback
+        if not isinstance(enabled, list) or any(not isinstance(name, str) or name not in names for name in enabled):
+            raise ValueError("ops.config.enable_fallback must be a list of operator names.")
 
     def validate_model_config(self) -> None:
         """Validate model loading configuration."""
@@ -828,8 +844,6 @@ class FSDPTurboConfig:
             raise ValueError("model.skip_weight_load must be a boolean.")
         if not isinstance(self.model.use_fused_clipped_swiglu, bool):
             raise ValueError("model.use_fused_clipped_swiglu must be a boolean.")
-        if self.model.engram_gate_impl not in ("eager", "pypto", "tilekernels"):
-            raise ValueError("model.engram_gate_impl must be 'eager', 'pypto' or 'tilekernels'.")
         if self.model.head_compute_dtype not in ("fp32", "bf16"):
             raise ValueError("model.head_compute_dtype must be 'fp32' or 'bf16'.")
         if not isinstance(self.model.attn_implementation, str) or not self.model.attn_implementation:
@@ -863,6 +877,29 @@ class FSDPTurboConfig:
         """Validate and normalize dataloader configuration."""
         if self.data.max_seq_length <= 0:
             raise ValueError("data.max_seq_length must be positive.")
+        if not isinstance(self.data.balance_sample_lengths, bool):
+            raise ValueError("data.balance_sample_lengths must be a boolean.")
+        length_column = self.data.sample_length_column
+        if length_column is not None and (not isinstance(length_column, str) or not length_column.strip()):
+            raise ValueError("data.sample_length_column must be a non-empty column name when provided.")
+        if self.data.balance_sample_lengths:
+            if not isinstance(self.data.batch_size, int) or self.data.batch_size <= 1:
+                raise ValueError(
+                    "data.balance_sample_lengths requires data.batch_size to be an integer greater than 1."
+                )
+            if self.data.pack_online or self.data.sfa_layout == "TND":
+                raise ValueError("data.balance_sample_lengths requires unpacked records.")
+            data_columns = (
+                "text",
+                "input_ids",
+                "attention_mask",
+                "labels",
+                self.data.text_column,
+                self.data.image_column,
+                self.data.conversation_column,
+            )
+            if length_column is not None and length_column in data_columns:
+                raise ValueError("data.sample_length_column must be separate from model input and label columns.")
         supported_media_keys = {"images", "medias"}
         if self.data.media_key not in supported_media_keys:
             raise ValueError(
@@ -1226,7 +1263,7 @@ class FSDPTurboConfig:
             and not qwen_embedded_cp
             and not self.distributed.cp_plan.tnd_enabled
         ):
-            if self.model.engram_gate_impl != "eager":
+            if self.ops.engram_gate != "eager":
                 raise ValueError("Native KV-AllGather CP requires eager Engram gating.")
             if any(
                 (
@@ -1248,10 +1285,10 @@ class FSDPTurboConfig:
                 raise ValueError("DeepSeek-V4.1 CP currently supports BSND input only.")
             if any(
                 (
-                    self.ops.get("mhc_post") == "tilekernels",
-                    self.ops.get("inplace_rope") != "eager",
-                    self.ops.get("einsum") != "eager",
-                    self.ops.get("partial_rope") != "eager",
+                    self.ops.mhc_post == "tilekernels",
+                    self.ops.inplace_rope != "eager",
+                    self.ops.einsum != "eager",
+                    self.ops.partial_rope != "eager",
                 )
             ):
                 raise ValueError(
@@ -1475,51 +1512,50 @@ class FSDPTurboConfig:
                     f"quantization. Remove {offending} or use another dispatcher."
                 )
 
-    def validate_vp_config(self):
-        """vocab parallelize plan
-
-        config = FSDPTurboConfig(
-            distributed=DistributedConfig(
-                vp_plan=VPPlanConfig(
-                    apply_modules: ['model.language_model.layers.{*}.ple.ple_embedding.ngram_embedding']
-                )
-            )
-        )
-        """
+    def validate_vp_config(self) -> None:
+        """Validate the vocabulary plan and reserve FSDP modules only for an active plan."""
         vp_plan = self.distributed.vp_plan
-        if vp_plan is None:
+        vp_size = self.distributed.vocab_parallel_size
+        world_size = get_world_size()
+        if vp_size < 1 or world_size % vp_size:
+            raise ValueError(f"vocab_parallel_size ({vp_size}) must be positive and divide WORLD_SIZE ({world_size}).")
+        has_targets = bool(vp_plan and vp_plan.apply_modules)
+        if vp_size == 1 or not has_targets:
+            if vp_size > 1 or has_targets:
+                print_rank(
+                    logger.warning,
+                    "Skipping vocabulary parallelism. Set vocab_parallel_size > 1 and specify vp_plan.apply_modules.",
+                )
+            self.distributed.vp_plan = None
             return
-        if self.distributed.vocab_parallel_size <= 1:
-            raise ValueError(
-                "distributed.vp_plan requires distributed.vocab_parallel_size > 1; "
-                "remove vp_plan to use the frozen CPU-offload path."
-            )
         if not isinstance(vp_plan.host_by_cpu, bool):
             raise ValueError("distributed.vp_plan.host_by_cpu must be a boolean.")
         for name in ("dedup", "prefetch", "prefetch_split", "async_offload", "device_merge", "device_sort"):
             if not isinstance(getattr(vp_plan, name), bool):
                 raise ValueError(f"distributed.vp_plan.{name} must be a boolean.")
-        if vp_plan.prefetch and not vp_plan.host_by_cpu:
-            raise ValueError("VP prefetch requires host_by_cpu.")
-        if vp_plan.prefetch_split and not vp_plan.prefetch:
-            raise ValueError("prefetch_split requires prefetch.")
-        if not vp_plan.apply_modules:
-            raise ValueError("distributed.vp_plan.apply_modules must not be empty when vp_plan is set.")
+        if not vp_plan.host_by_cpu and (vp_plan.prefetch or vp_plan.prefetch_split):
+            raise ValueError("VP prefetch and prefetch_split require host_by_cpu.")
         if vp_plan.apply_vfsdp_modules is None:
             vp_plan.apply_vfsdp_modules = vp_plan.apply_modules
         if vp_plan.gradient_divide_factor is None:
-            # Match the FSDP gradient averaging applied to dense parameters:
-            # the raw VP table gradient is a sum over all vp ranks' tokens.
-            # torchrun sets WORLD_SIZE; fall back to 1 for non-distributed runs.
-            vp_plan.gradient_divide_factor = float(int(os.environ.get("WORLD_SIZE", "1")))
+            # Match FSDP's averaging of the dense parameter gradients.
+            vp_plan.gradient_divide_factor = float(world_size)
         if vp_plan.gradient_divide_factor <= 0:
             raise ValueError("distributed.vp_plan.gradient_divide_factor must be positive.")
-        if self.distributed.vocab_fully_shard_parallel_size is None:
-            # torchrun sets WORLD_SIZE; fall back to 1 for non-distributed runs.
-            world_size = int(os.environ.get("WORLD_SIZE", "1"))
-            self.distributed.vocab_fully_shard_parallel_size = world_size // (
-                self.distributed.vocab_data_parallel_size * self.distributed.vocab_parallel_size
+        # The native mesh derives V-FSDP from VDP, or VDP if V-FSDP was specified.
+        vfsdp_size = self.distributed.vocab_fully_shard_parallel_size
+        group_count = world_size // vp_size
+        known_size = self.distributed.vocab_data_parallel_size if vfsdp_size is None else vfsdp_size
+        if known_size <= 0 or group_count % known_size:
+            raise ValueError(
+                f"VP times the configured VDP or V-FSDP size ({vp_size} * {known_size}) "
+                f"must be positive and divide WORLD_SIZE ({world_size})."
             )
+        inferred_size = group_count // known_size
+        if vfsdp_size is None:
+            self.distributed.vocab_fully_shard_parallel_size = inferred_size
+        else:
+            self.distributed.vocab_data_parallel_size = inferred_size
 
         if vp_plan.host_by_cpu and self.distributed.vocab_fully_shard_parallel_size != 1:
             raise ValueError("host_by_cpu requires singleton V-FSDP.")
@@ -2028,6 +2064,8 @@ def load_config_from_yaml(
 
     # Extract top-level sub-configs (promoted from old TrainConfig)
     model_raw = raw.pop("model", None)
+    if isinstance(model_raw, dict) and "engram_gate_impl" in model_raw:
+        raise ValueError("model.engram_gate_impl has been removed; configure engram_gate in top-level ops.")
     if isinstance(model_raw, dict) and "ops" in model_raw:
         raise ValueError("ops must be a top-level YAML mapping alongside model, not model.ops.")
     if isinstance(model_raw, dict) and {"use_fused_mhc", "tilekernels"} & model_raw.keys():

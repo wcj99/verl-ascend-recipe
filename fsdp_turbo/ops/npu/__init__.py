@@ -14,7 +14,6 @@
 import logging
 
 # Register the lazy adapter before imports of optional native libraries.
-from fsdp_turbo.ops.npu.tilekernels_engram import tilekernels_engram_gate_npu
 from fsdp_turbo.ops.npu.cce_loss import cce_loss_npu
 from fsdp_turbo.ops.npu.payload_quant import (
     dequant_fp8_blockwise_npu,
@@ -26,7 +25,6 @@ from fsdp_turbo.ops.npu.payload_quant import (
 from fsdp_turbo.ops.npu.attn_res import attn_res_npu
 from fsdp_turbo.utils.log import log_warning_once
 
-from fsdp_turbo.ops.npu.engram import engram_backward_npu, engram_forward_npu, engram_wkv_npu
 from fsdp_turbo.ops.npu.grouped_matmul import grouped_matmul_npu, w4a16_grouped_matmul_npu
 from fsdp_turbo.ops.npu.grouped_matmul_mc2 import all2all_grouped_matmul_npu, grouped_matmul_all2all_npu
 from fsdp_turbo.ops.npu.moonep_grouped_matmul import (
@@ -52,7 +50,6 @@ from fsdp_turbo.ops.npu.selected_attention import selected_attention_npu
 from fsdp_turbo.ops.npu.qsa import qsa_compress_block_keys_npu, qsa_selected_token_mask_npu
 
 from fsdp_turbo.ops.npu.situ_glu import situ_glu_npu
-from fsdp_turbo.ops.npu.lightning_indexer import fused_lightning_indexer
 from fsdp_turbo.ops.npu.flash_attn import flash_attention_npu
 from fsdp_turbo.ops.npu.sparse_indexer_loss import sparse_indexer_gradient_npu
 
@@ -96,9 +93,6 @@ __all__ = [
     'causal_conv1d_update_npu',
     'chunk_gdn_npu',
     'fused_recurrent_gdn_npu',
-    'engram_forward_npu',
-    'engram_backward_npu',
-    'engram_wkv_npu',
     'grouped_matmul_npu',
     'w4a16_grouped_matmul_npu',
     'all2all_grouped_matmul_npu',
@@ -124,7 +118,5 @@ __all__ = [
     'get_hifloat8_dtype',
     'get_e8m0_dtype',
     'situ_glu_npu',
-    'fused_lightning_indexer',
     'flash_attention_npu',
-    'tilekernels_engram_gate_npu',
 ]

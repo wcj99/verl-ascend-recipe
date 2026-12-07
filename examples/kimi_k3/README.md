@@ -141,7 +141,7 @@ padding，并通过 `attention_mask` 排除 padding token。
 
 ## 环境依赖
 
-在<term>Ascend 950PR&950DT系列产品</term>上执行Kimi K3预训练前，需要先下载并安装`mindspeed_ops`库 https://gitcode.com/Ascend/MindSpeed-Ops
+在<term>Ascend 950PR&950DT系列产品</term>上执行Kimi K3预训练前，需要先下载并安装[`mindspeed_ops`](https://gitcode.com/Ascend/MindSpeed-Ops)库
 
 ### 安装 ops-transformer 以适配 AscendC 版本 attn_res
 
@@ -254,6 +254,19 @@ CP 路径不需要手工选择内核：任何 CP 配置（ulysses/kcp/kv_allgath
 - flash 与 eager 存在 kernel 级数值差异，切换后需重新生成精度基线。
 - 若 CP 开启但 flash patch 未生效（例如自行裁剪了 patch 列表），flash 前向会显式
   报错而不是静默算错。
+
+## KDA CP 模式总览
+
+Ulysses、KCP和Hybrid P2P共用本示例的[`config.yaml`](./config.yaml)，通过`kda_backend`与并行度组合选择：
+
+| 模式 | `kda_backend` | `ulysses_parallel_size`（U） | `kcp_parallel_size` | `kda_p2p_parallel_size`（K） |
+|---|---|---|---|---|
+| Ulysses | `kcp` | >1 | 1 | 1 |
+| KCP | `kcp` | 1 | >1 | 1 |
+| Hybrid P2P | `hybrid_p2p` | ≥1 | 1 | ≥1 |
+
+Ulysses和KCP的函数替换配置分别见[开启 Ulysses CP](#开启-ulysses-cp)与[开启 KCP](#开启-kcp)。
+Kimi K3基础模型与Hybrid CP工厂统一位于`fsdp_turbo/models/kimi/kimi_k3/modeling_kimi_k3.py`，通过同一模块选择模型类。
 
 ## 开启 KCP
 

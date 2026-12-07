@@ -5,7 +5,7 @@ import argparse
 import logging
 import math
 import os
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -134,12 +134,10 @@ class DeepseekV41Trainer(BaseTrainer):
             model_args=model_args,
             tokenizer=self.tokenizer,
             engram_storage_backend=self.config.model.engram_storage_backend,
-            use_fused_lightning_indexer=(self.config.model.use_fused_lightning_indexer),
             use_fused_lightning_indexer_loss=self.config.model.use_fused_lightning_indexer_loss,
             indexer_loss_coeff=self.config.model.indexer_loss_coeff,
-            ops=self.config.ops,
+            ops={name: value for name, value in asdict(self.config.ops).items() if value is not None},
             use_fused_clipped_swiglu=self.config.model.use_fused_clipped_swiglu,
-            engram_gate_impl=self.config.model.engram_gate_impl,
             head_compute_dtype=self.config.model.head_compute_dtype,
             chunk_loss=self.config.memory.chunk_loss,
             chunk_loss_size=self.config.memory.chunk_loss_size,
