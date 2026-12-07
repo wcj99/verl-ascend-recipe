@@ -94,7 +94,20 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if self.engine_config.qwen4_ple_sharded_load:
+            if self.model_config.hf_config.model_type != "qwen4_moe" or self._is_lora:
+                raise ValueError("qwen4_ple_sharded_load requires a non-LoRA qwen4_moe model")
+            from .qwen4_ple import load_state_dict_with_sharded_ple
+
+            fsdp2_load_full_state_dict(
+                module,
+                full_state,
+                None,
+                offload_policy,
+                state_dict_loader=load_state_dict_with_sharded_ple,
+            )
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
 

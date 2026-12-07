@@ -93,5 +93,106 @@ def iter_ple_shards(name, param, model_dir, device, trace=False):
             if world > 1:
                 dist.broadcast(target, src=dist.get_global_rank(group, owner), group=group)
         if trace and rank == 0:
-            print(f"[Q4_SYNC_PLE] {key} rows=[{start},{stop}) shape={tuple(chunk.shape)} dtype={chunk.dtype}", flush=True)
+            print(
+                f"[Q4_SYNC_PLE] {key} rows=[{start},{stop}) shape={tuple(chunk.shape)} dtype={chunk.dtype}", flush=True
+            )
         yield key, chunk
+
+
+@torch.no_grad()
+def load_state_dict_with_sharded_ple(model, full_state, *, options, chunk_bytes=64 * 1024**2):
+    """Load ordinary weights normally and stream PLE into existing row shards.
+
+    Rank 0 retains the full CPU PLE source. Only one bounded chunk is staged on
+    the collective device at a time, in the destination parameter dtype.
+    Supports one Shard(0) mesh axis, optionally with replicated axes.
+    """
+    from dataclasses import replace
+
+    from torch.distributed.checkpoint.state_dict import set_model_state_dict
+
+    # Read live parameters without detach: Ascend DTensors moved from CPU to
+    # NPU can fail in detach() while reconstructing their storage wrapper.
+    # This loader already runs under no_grad; no autograd graph is retained.
+    state = model.state_dict(keep_vars=True)
+    names = sorted(name for name in state if name.endswith(".ple.ple_embedding.ngram_embedding.weight"))
+    plans = {}
+    error = None
+    try:
+        if not names:
+            raise ValueError("No Qwen4 PLE weights found for sharded initialization")
+        if chunk_bytes <= 0:
+            raise ValueError("chunk_bytes must be positive")
+        if not options.full_state_dict or not options.broadcast_from_rank0:
+            raise ValueError("PLE initialization requires full_state_dict and broadcast_from_rank0")
+        if dist.get_rank() == 0:
+            missing = set(state) - set(full_state)
+            unexpected = set(full_state) - set(state)
+            if missing or unexpected:
+                raise ValueError(f"State dict mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+        for name in names:
+            param = state[name]
+            if not isinstance(param, DTensor) or param.ndim != 2:
+                raise ValueError(f"{name} must be a row-sharded 2D DTensor")
+            axes = [i for i, placement in enumerate(param.placements) if not placement.is_replicate()]
+            if len(axes) != 1 or type(param.placements[axes[0]]) is not Shard:
+                raise ValueError(f"Unsupported PLE placements for {name}: {param.placements}")
+            axis = axes[0]
+            if param.placements[axis].dim != 0:
+                raise ValueError(f"{name} must be sharded along rows")
+            coordinate = param.device_mesh.get_coordinate()
+            if coordinate is None:
+                raise ValueError(f"Current rank is not in the PLE mesh for {name}")
+            rows, width = param.shape
+            world = param.device_mesh.size(axis)
+            rank_rows = (rows + world - 1) // world
+            start = min(rows, coordinate[axis] * rank_rows)
+            stop = min(rows, start + rank_rows)
+            local = param.to_local()
+            if local.is_meta or tuple(local.shape) != (stop - start, width):
+                raise ValueError(f"Invalid local PLE shard for {name}: {local.shape}")
+            row_bytes = width * param.element_size()
+            if chunk_bytes < row_bytes:
+                raise ValueError(f"chunk_bytes cannot hold one row of {name}")
+            if dist.get_rank() == 0:
+                source = full_state.get(name)
+                if (
+                    not isinstance(source, torch.Tensor)
+                    or source.is_meta
+                    or source.device.type != "cpu"
+                    or tuple(source.shape) != tuple(param.shape)
+                ):
+                    raise ValueError(f"Rank 0 requires a full CPU source for {name}")
+            plans[name] = (start, stop, chunk_bytes // row_bytes, local.device)
+    except ValueError as exc:
+        error = str(exc)
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    if any(errors):
+        raise ValueError(f"Invalid sharded PLE initialization: {errors}")
+
+    # Keep ordinary keys strict: only the explicitly streamed PLE keys may be missing.
+    regular_state = {name: value for name, value in full_state.items() if name not in plans}
+    result = set_model_state_dict(model, regular_state, options=replace(options, strict=False))
+    missing = set(result.missing_keys) - set(names)
+    if missing or result.unexpected_keys:
+        raise RuntimeError(f"State dict mismatch: missing={sorted(missing)}, unexpected={result.unexpected_keys}")
+
+    # set_model_state_dict may replace storage; obtain the actual destination again.
+    state = model.state_dict(keep_vars=True)
+    for name in names:
+        param = state[name]
+        local = param.to_local()
+        start, stop, chunk_rows, device = plans[name]
+        rows, width = param.shape
+        for offset in range(0, rows, chunk_rows):
+            size = min(chunk_rows, rows - offset)
+            chunk = torch.empty((size, width), dtype=param.dtype, device=device)
+            if dist.get_rank() == 0:
+                chunk.copy_(full_state[name].narrow(0, offset, size))
+            dist.broadcast(chunk, src=0)
+            left, right = max(start, offset), min(stop, offset + size)
+            if left < right:
+                local.narrow(0, left - start, right - left).copy_(chunk.narrow(0, left - offset, right - left))
+            del chunk
+    return result
