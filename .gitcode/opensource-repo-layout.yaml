@@ -161,6 +161,8 @@ files:
     type: upstream
   - path: "./fsdp_turbo/ops/npu/situ_glu.py"
     type: upstream
+  - path: "./fsdp_turbo/ops/qsa_indexer/qsa_indexer_ascendc.py"
+    type: upstream
   - path: "./fsdp_turbo/ops/triton/causal_conv1d.py"
     type: upstream
   - path: "./fsdp_turbo/ops/triton/causal_conv1d_kernel.py"

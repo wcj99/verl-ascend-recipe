@@ -18,6 +18,17 @@ import types
 import torch
 
 
+IS_NPU_AVAILABLE = False
+try:
+    import torch_npu  # noqa: F401
+
+    # torch_npu imports fine even with no visible device (e.g. CPU-only UT
+    # runs), so additionally require an actually usable NPU device.
+    IS_NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
+except Exception:
+    IS_NPU_AVAILABLE = False
+
+
 IS_FLA_NPU_AVAILABLE = False
 try:
     import fla_npu  # noqa: F401
