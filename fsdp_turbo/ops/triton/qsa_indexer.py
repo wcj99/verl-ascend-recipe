@@ -498,6 +498,9 @@ def qsa_selected_token_mask_triton(
     sparse_start = max(0, token_budget - query_position_offset)
     if num_blocks > block_budget and sparse_start < query_length:
         block_q, block_p, block_d = 64, 128, triton.next_power_of_2(head_dim)
+        if device_type == "npu" and head_dim == 128 and "950" in torch.npu.get_device_name(index_queries.device):
+            # The default score tile exceeds the on-chip buffer on Ascend 950DT.
+            block_q, block_p = 32, 64
         if block_keys is not None:
             # Already pooled, normalized and RoPE-rotated by the CP forward.
             compressed = block_keys.contiguous()

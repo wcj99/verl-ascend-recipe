@@ -60,6 +60,7 @@ from transformers.utils.generic import (
 )
 from transformers.utils.import_utils import is_torchdynamo_exporting
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
+from fsdp_turbo.ops.rope import rope
 from transformers.vision_utils import (
     get_vision_attention_seqlens,
     get_vision_interpolation_indices_and_weights,
@@ -76,11 +77,13 @@ logger = logging.get_logger(__name__)
 
 
 class Qwen4MoeTextRMSNorm(nn.Module):
-    def __init__(self, hidden_size: int, group_size: int | None = None, eps: float = 1e-6):
+    def __init__(self, hidden_size: int, group_size: int | None = None, eps: float = 1e-6, *, implementation: str = "eager"):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.group_size = group_size
+        self.fused = implementation == "ascendc" or (implementation == "ascendc_ungrouped" and group_size is None)
+        self._norm_ones = None
         if group_size is not None and hidden_size % group_size != 0:
             raise ValueError(f"hidden_size ({hidden_size}) must be divisible by group_size ({group_size}).")
 
@@ -91,6 +94,17 @@ class Qwen4MoeTextRMSNorm(nn.Module):
         return out.flatten(-2) if self.group_size is not None else out
 
     def forward(self, x):
+        if self.fused and x.device.type == "npu":
+            from fsdp_turbo.ops.rms_norm.rms_norm_ascendc import rms_norm_ascendc
+
+            weight = 1.0 + self.weight.float()
+            if self.group_size is None:
+                return rms_norm_ascendc(x.float(), weight, self.eps).type_as(x)
+            grouped = x.float().unflatten(-1, (-1, self.group_size))
+            if self._norm_ones is None or self._norm_ones.device != x.device:
+                self._norm_ones = x.new_ones(self.group_size, dtype=torch.float32)
+            normalized = rms_norm_ascendc(grouped, self._norm_ones, self.eps)
+            return (normalized.flatten(-2) * weight).type_as(x)
         output = self._norm(x.float())
         # Llama does x.to(float16) * w whilst Qwen4MoeText is (x * w).to(float16)
         # See https://github.com/huggingface/transformers/pull/29402
@@ -104,13 +118,24 @@ class Qwen4MoeTextRMSNorm(nn.Module):
 # NOTE: the FLA package does not re-cast to `input_dtype` in its implementation, maybe we should do the same
 @use_kernel_forward_from_hub("RMSNormGated")
 class Qwen4MoeTextRMSNormGated(nn.Module):
-    def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = "silu") -> None:
+    def __init__(
+        self, hidden_size: int, eps: float = 1e-6, activation: str = "silu",
+        implementation: str = "eager",
+    ) -> None:
         super().__init__()
+        if implementation not in ("eager", "triton"):
+            raise ValueError("rmsnormgated_implementation must be 'eager' or 'triton'")
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
         self.activation = activation
+        self.implementation = implementation
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if self.implementation == "triton":
+            from fsdp_turbo.ops.rmsnorm_gated import rmsnorm_gated
+            return rmsnorm_gated(
+                hidden_states, gate, self.weight, self.variance_epsilon, self.activation
+            )
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
@@ -472,6 +497,8 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         self.key_dim = self.head_k_dim * self.num_k_heads
         self.value_dim = self.head_v_dim * self.num_v_heads
 
+        self.gdn_implementation = getattr(config, "gdn_implementation", "eager")
+        self.causal_conv1d_implementation = getattr(config, "causal_conv1d_implementation", "eager")
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.layer_idx = layer_idx
         self.activation = config.hidden_act
@@ -496,7 +523,8 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         A = torch.empty(self.num_v_heads).uniform_(0.01, 16)
         self.A_log = nn.Parameter(torch.log(A))
         self.norm = Qwen4MoeTextRMSNormGated(
-            self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act
+            self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act,
+            implementation=getattr(config, "rmsnormgated_implementation", "eager"),
         )
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
 
@@ -535,16 +563,23 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        mixed_qkv = causal_conv1d_forward(
-            self.conv1d,
-            mixed_qkv,
-            cache,
-            self.layer_idx,
-            activation=self.activation,
-            **kwargs,
-        )
+        if cache is None and self.causal_conv1d_implementation == "ascendc":
+            from fsdp_turbo.ops.causal_conv1d import causal_conv1d
 
-        mixed_qkv = mixed_qkv.transpose(1, 2)
+            mixed_qkv, _ = causal_conv1d(
+                mixed_qkv.transpose(1, 2),
+                self.conv1d.weight.squeeze(1).T,
+                self.conv1d.bias,
+                activation=self.activation,
+                cu_seqlens=kwargs.get("cu_seq_lens_q"),
+                head_num=2 * self.num_k_heads + self.num_v_heads,
+                implementation="ascendc",
+            )
+        else:
+            mixed_qkv = causal_conv1d_forward(
+                self.conv1d, mixed_qkv, cache, self.layer_idx, activation=self.activation, **kwargs
+            ).transpose(1, 2)
+
         query, key, value = torch.split(
             mixed_qkv,
             [
@@ -563,7 +598,32 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         # If the model is loaded in fp16, without the .float() here, A might be -inf
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if recurrent_state is not None and seq_len == 1:
+        if cache is None and self.gdn_implementation == "mm_ascendc":
+            from mindspeed_mm.fsdp.ops.gdn.flash_gated_delta_rule import flash_gated_delta_rule
+
+            core_attn_out, _ = flash_gated_delta_rule(
+                query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
+                g=g, beta=beta, use_qk_l2norm_in_kernel=True,
+                cu_seqlens=kwargs.get("cu_seq_lens_q"), skip_recompute=False,
+            )
+        elif cache is None and self.gdn_implementation == "ascendc":
+            from fsdp_turbo.ops.gdn import chunk_gdn
+
+            if self.num_v_heads != self.num_k_heads:
+                groups = self.num_v_heads // self.num_k_heads
+                query = query.repeat_interleave(groups, dim=2)
+                key = key.repeat_interleave(groups, dim=2)
+            core_attn_out, _ = chunk_gdn(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=kwargs.get("cu_seq_lens_q"),
+                implementation="ascendc",
+            )
+        elif recurrent_state is not None and seq_len == 1:
             core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
                 query,
                 key,
@@ -674,6 +734,9 @@ class Qwen4MoeTextExperts(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.num_experts = config.num_experts
+        self.use_grouped_expert_matmul = getattr(config, "use_grouped_expert_matmul", False)
+        self.use_fused_expert_swiglu = getattr(config, "use_fused_expert_swiglu", True)
+        self.use_fused_expert_permute = getattr(config, "use_fused_expert_permute", True)
         self.hidden_dim = config.hidden_size
         self.intermediate_dim = config.moe_intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
@@ -686,6 +749,21 @@ class Qwen4MoeTextExperts(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if (
+            self.use_grouped_expert_matmul
+            and hidden_states.device.type == "npu"
+            and self.config.hidden_act == "silu"
+            and not self._is_expert_parallel
+        ):
+            from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
+
+            expert_ids = top_k_index.int()
+            routed, row_ids = permute(hidden_states, expert_ids, use_eager=not self.use_fused_expert_permute)
+            counts = torch.histc(expert_ids, bins=self.num_experts, min=0, max=self.num_experts).long()
+            gate_up = grouped_matmul(routed, counts, self.gate_up_proj)
+            activated = swiglu(gate_up, fused=self.use_fused_expert_swiglu)
+            values = grouped_matmul(activated, counts, self.down_proj)
+            return unpermute(values, row_ids, probs=top_k_weights, use_eager=not self.use_fused_expert_permute)
         final_hidden_states = torch.zeros_like(hidden_states)
         with torch.no_grad():
             expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1)
@@ -858,6 +936,12 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
+        ngram_ids = self._ngram_ids(input_ids, cache, **kwargs)
+        weight_device = self.ngram_embedding.weight.device
+        execution_device = weight_device if weight_device.type != "meta" else None
+        return self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device).flatten(-2)
+
+    def _ngram_ids(self, input_ids, cache, **kwargs):
         input_ids = input_ids.long()
         # This is a trick to store the previous N=self.context_len `input_ids` - indeed the manipulations are identical to storing
         # a past conv_state, so we can use an additional conv_states inside the Cache for it
@@ -902,13 +986,7 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
             ngram_ids = torch.remainder(mixed_ids.unsqueeze(-1), head_vocab_sizes.view(1, 1, -1))
             blocks.append(ngram_ids + head_offsets.view(1, 1, -1))
 
-        ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
-        # We need explicit device placement here, as the embedding may be skipped from device_map completely (we just need to be
-        # careful in the case of offloading to disk)
-        execution_device = (
-            self.ngram_embedding.weight.device if self.ngram_embedding.weight.device.type != "meta" else None
-        )
-        return self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device).flatten(-2)
+        return torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
 
 
 @use_kernelized_func(causal_conv1d_fn)
@@ -933,9 +1011,18 @@ class Qwen4MoeTextPLELayer(nn.Module):
         self.short_conv_state_len = (conv_kernel_size - 1) * conv_dilation
         self.key_proj = nn.Linear(ple_embed_dim, hc_hidden_size, bias=False)
         self.value_proj = nn.Linear(ple_embed_dim, self.hidden_size, bias=False)
-        self.norm_key = Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
-        self.norm_query = Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
-        self.norm_conv = Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        self.norm_key = Qwen4MoeTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
+        self.norm_query = Qwen4MoeTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
+        self.norm_conv = Qwen4MoeTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
         self.conv1d = nn.Conv1d(
             hc_hidden_size,
             hc_hidden_size,
@@ -977,7 +1064,9 @@ class Qwen4MoeTextPLELayer(nn.Module):
         conv_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        embeddings = self.ple_embedding(input_ids, cache, **kwargs)
+        embeddings = kwargs.pop("prefetched_ple_rows", None)
+        if embeddings is None:
+            embeddings = self.ple_embedding(input_ids, cache, **kwargs)
         key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
         value = self.value_proj(embeddings)
         query_normed = self.norm_query(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
@@ -1188,6 +1277,7 @@ def select_compression_indices(
     budget: int,
     group_size: int,
     include_tail: bool = True,
+    mask_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups from the top-k selection.
@@ -1226,6 +1316,19 @@ def select_compression_indices(
 
     group_budget = budget // group_size
     groups = select_topk_indices(scores, group_budget)
+
+    if mask_dtype is not None:
+        from fsdp_turbo.ops.triton.qsa_id2mask import qsa_id_to_mask
+
+        length = scores.shape[-2]
+        prefix = min(length, budget + group_size - 1)
+        sparse_groups = groups[:, prefix:]
+        if sparse_groups.shape[-1] < group_budget:
+            sparse_groups = F.pad(sparse_groups, (0, group_budget - sparse_groups.shape[-1]), value=-1)
+        return qsa_id_to_mask(
+            sparse_groups, query_length=length, kv_length=length, token_budget=budget,
+            compress_ratio=group_size, dtype=mask_dtype,
+        )
 
     # Expand groups into valid-token ranks, preserving -1 for invalid selections
     offsets = torch.arange(group_size, device=scores.device)
@@ -1272,15 +1375,31 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
     Returns:
         `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
     """
+    rotary_dim = cos.shape[-1]
+    if q.device.type == "npu":
+        # Turbo RoPE consumes [batch, sequence, heads, rotary_dim] and the
+        # unique half of the duplicated HF coefficients.
+        half_cos = cos[..., : rotary_dim // 2].unsqueeze(2)
+        half_sin = sin[..., : rotary_dim // 2].unsqueeze(2)
+
+        def _apply_fused_rope(value):
+            if value is None:
+                return None
+            sequence_major = value.transpose(1, 2) if unsqueeze_dim == 1 else value
+            rotated = rope(sequence_major[..., :rotary_dim], half_cos, half_sin)
+            if rotary_dim < value.shape[-1]:
+                rotated = torch.cat((rotated, sequence_major[..., rotary_dim:]), dim=-1)
+            return rotated.transpose(1, 2) if unsqueeze_dim == 1 else rotated
+
+        q_rotated = _apply_fused_rope(q)
+        return q_rotated if k is None else (q_rotated, _apply_fused_rope(k))
+
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
-    rotary_dim = cos.shape[-1]
 
     # Keep half or full tensor for later concatenation
     q_rope, q_nope = q[..., :rotary_dim], q[..., rotary_dim:]
-    # Apply rotary embeddings on the first half or full tensor
     q_rope = (q_rope * cos) + (rotate_half(q_rope) * sin)
-    # Concatenate back to full shape
     q_rotated = torch.cat([q_rope, q_nope], dim=-1)
 
     if k is not None:
@@ -1288,8 +1407,7 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
         k_rope = (k_rope * cos) + (rotate_half(k_rope) * sin)
         k_rotated = torch.cat([k_rope, k_nope], dim=-1)
         return q_rotated, k_rotated
-    else:
-        return q_rotated
+    return q_rotated
 
 
 class Qwen4MoeTextQSAIndexer(nn.Module):
@@ -1301,6 +1419,11 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         self.index_n_heads = config.indexer_n_heads
         self.index_kv_heads = config.indexer_kv_heads
         self.index_head_dim = config.indexer_head_dim
+        self.implementation = getattr(config, "qsa_indexer_implementation", "eager")
+        self.id2mask_implementation = getattr(config, "qsa_id2mask_implementation", "eager")
+        self.return_token_ids = (
+            self.implementation == "ascendc" and getattr(config, "qsa_implementation", "eager") != "flash_attention_2"
+        )
         self.token_budget = config.indexer_budget
         self.compress_ratio = config.indexer_compress_ratio
         self.index_qk_proj = nn.Linear(
@@ -1308,9 +1431,16 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
             (self.index_n_heads + self.index_kv_heads) * self.index_head_dim,
             bias=False,
         )
-        self.q_layernorm = Qwen4MoeTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
-        self.k_layernorm = Qwen4MoeTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
+        self.q_layernorm = Qwen4MoeTextRMSNorm(
+            self.index_head_dim, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
+        self.k_layernorm = Qwen4MoeTextRMSNorm(
+            self.index_head_dim, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
 
+    @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -1336,6 +1466,25 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         k = k.reshape(*hidden_shape).squeeze(2)
 
         # Retain group-start M-RoPE across decoding steps.
+        prefix_mask = kwargs.get("qsa_prefix_mask")
+        if prefix_mask is not None and self.implementation == "ascendc":
+            from fsdp_turbo.ops.qsa_indexer import qsa_indexer
+
+            return qsa_indexer(
+                q, k, cos, sin, prefix_mask, self.k_layernorm,
+                rms_norm_eps=self.k_layernorm.eps, token_budget=self.token_budget,
+                compress_ratio=self.compress_ratio, id2mask_implementation=self.id2mask_implementation,
+                return_token_ids=self.return_token_ids,
+            )
+        if prefix_mask is not None:
+            from fsdp_turbo.ops.qsa import qsa_selected_token_mask
+
+            return qsa_selected_token_mask(
+                q, k, cos, sin, prefix_mask, self.k_layernorm.weight,
+                rms_norm_eps=self.k_layernorm.eps, token_budget=self.token_budget,
+                compress_ratio=self.compress_ratio, validate_prefix_mask=False,
+            )
+
         rope_dim = cos.shape[-1]
         states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
 
@@ -1355,11 +1504,32 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
+        if self.implementation == "lightning" and kwargs.get("qsa_block_mask"):
+            from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
+            from fsdp_turbo.ops.triton.qsa_id2mask import qsa_id_to_mask
+
+            topk = self.token_budget // group_size
+            prefix = min(seq_length, self.token_budget + group_size - 1)
+            if prefix < seq_length:
+                weights = torch.full(q.shape[:3], self.index_head_dim**-0.5, device=q.device, dtype=torch.float32)
+                block_ids = lightning_indexer_v2(
+                    q, k[:, :seq_length // group_size], weights, topk=topk, compress_ratio=group_size,
+                )[:, prefix:]
+            else:
+                block_ids = torch.empty((batch_size, 0, topk), device=q.device, dtype=torch.int32)
+            return qsa_id_to_mask(
+                block_ids, query_length=seq_length, kv_length=seq_length,
+                token_budget=self.token_budget, compress_ratio=group_size, dtype=q.dtype,
+            )
+
         # Score groups of tokens
         scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
         scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
+        return select_compression_indices(
+            scores, attention_mask, self.token_budget, group_size=group_size,
+            mask_dtype=q.dtype if kwargs.get("qsa_block_mask") else None,
+        )
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -1423,8 +1593,14 @@ class Qwen4MoeTextAttention(nn.Module):
         self.o_proj = nn.Linear(
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
-        self.q_norm = Qwen4MoeTextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = Qwen4MoeTextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.q_norm = Qwen4MoeTextRMSNorm(
+            self.head_dim, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
+        self.k_norm = Qwen4MoeTextRMSNorm(
+            self.head_dim, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
         self.indexer = Qwen4MoeTextQSAIndexer(config, layer_idx)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -1461,29 +1637,51 @@ class Qwen4MoeTextAttention(nn.Module):
             cache=cache,
             **kwargs,
         )
+        if kwargs.get("qsa_block_mask") or (
+            kwargs.get("qsa_prefix_mask") is not None and not self.indexer.return_token_ids
+        ):
+            attention_mask = topk_indices
+        else:
+            attention_mask = build_attention_mask_from_topk(
+                self.config,
+                topk_indices=topk_indices,
+                query_states=query_states,
+                kv_length=key_states.shape[-2],
+            )
 
-        attention_mask = build_attention_mask_from_topk(
-            self.config,
-            topk_indices=topk_indices,
-            query_states=query_states,
-            kv_length=key_states.shape[-2],
-        )
+        if getattr(self.config, "qsa_implementation", "eager") == "flash_attention_2":
+            import torch_npu
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
+            blocked = ~attention_mask if attention_mask.dtype == torch.bool else attention_mask.ne(0)
+            attn_output = torch_npu.npu_fusion_attention(
+                query_states.contiguous(),
+                key_states.contiguous(),
+                value_states.contiguous(),
+                query_states.shape[1],
+                "BNSD",
+                atten_mask=blocked.contiguous(),
+                scale=self.scaling,
+                keep_prob=1.0 - (self.attention_dropout if self.training else 0.0),
+                sparse_mode=0,
+                inner_precise=2,
+            )[0].transpose(1, 2)
+            attn_weights = None
+        else:
+            attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
 
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            indices=topk_indices,
-            **kwargs,
-        )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                indices=topk_indices,
+                **kwargs,
+            )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = attn_output * torch.sigmoid(gate)
@@ -1497,7 +1695,11 @@ class Qwen4MoeTextGatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         hc_hidden_size = self.hc_count * self.hidden_size
-        self.hc_norm = Qwen4MoeTextRMSNorm(hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        self.hc_norm = Qwen4MoeTextRMSNorm(
+            hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps,
+            implementation=getattr(config, "rmsnorm_implementation", "eager"),
+        )
+        self.qhc_implementation = getattr(config, "qhc_implementation", "eager")
         self.input_mix_weight_down = nn.Linear(hc_hidden_size, config.hc_lowrank, bias=False)
         self.input_mix_weight_up = nn.Linear(config.hc_lowrank, hc_hidden_size, bias=False)
         self.block_inject_weight = nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
@@ -1509,6 +1711,28 @@ class Qwen4MoeTextGatedResidual(nn.Module):
             raise ValueError(
                 f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
             )
+        w_gate = self.block_inject_weight.weight if self.block_inject_weight is not None else None
+        if self.qhc_implementation == "triton":
+            from fsdp_turbo.ops.text_gated_residual.text_gated_residual_triton import text_gated_residual_triton_backend
+
+            return text_gated_residual_triton_backend(
+                hyper_input, self.hc_norm.weight, self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight, w_gate,
+                hc_count=self.hc_count, hidden_size=self.hidden_size, eps=self.hc_norm.eps,
+            )
+        if self.qhc_implementation == "ascendc":
+            from fsdp_turbo.ops.text_gated_residual import text_gated_residual
+
+            # AscendC is first in the operator registry priority. The dispatcher
+            # retains Turbo's fallback behavior when the custom ACLNN package is absent.
+            return text_gated_residual(
+                hyper_input, self.hc_norm.weight, self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight, w_gate,
+                hc_count=self.hc_count, hidden_size=self.hidden_size, eps=self.hc_norm.eps,
+            )
+        if self.qhc_implementation != "eager":
+            raise ValueError("qhc_implementation must be 'eager', 'triton' or 'ascendc'")
+
         hyper_input_normed = self.hc_norm(hyper_input)
         input_mix_weight = F.silu(self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
         input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
@@ -1533,8 +1757,17 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
         self.mlp = Qwen4MoeTextSparseMoeBlock(config)
         ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
         self.ple = Qwen4MoeTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
+        self.triton_injection = getattr(config, "qhc_residual_injection", "eager")
         self.attn_hyper_connection = Qwen4MoeTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4MoeTextGatedResidual(config)
+
+    def _inject(self, hidden_states, injection_weights, hyper_input, site):
+        if self.triton_injection in ("both", site):
+            from mindspeed_mm.fsdp.ops.addcmul.addcmul_triton import triton_addcmul
+
+            return triton_addcmul(hidden_states, injection_weights, hyper_input, round_product=True)
+        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+        return hyper_input + injection.flatten(-2)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -1562,14 +1795,12 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "attention")
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         hidden_states = self.mlp(hidden_states)
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "mlp")
         return hidden_states
 
 
@@ -1662,7 +1893,46 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         hidden_states = hidden_states.repeat(1, 1, self.config.hc_count)
 
+        prefetched = {}
+        if cache is None and ple_input_ids is not None:
+            for idx, layer in enumerate(self.layers):
+                if layer.ple is None:
+                    continue
+                embedding = layer.ple.ple_embedding
+                lookup = getattr(embedding.ngram_embedding, "vp_prefetch", None)
+                if lookup is not None:
+                    ids = embedding._ngram_ids(ple_input_ids, None, **kwargs)
+                    prefetched[idx] = lookup(ids.to(embedding.ngram_embedding.weight.device))
+
+        block_mask = False
+        if (getattr(self.config, "qsa_id2mask_implementation", "eager") == "triton"
+                and cache is None and inputs_embeds.device.type == "npu"
+                and self.config._attn_implementation == "eager"
+                and getattr(self.config, "qsa_implementation", "eager") == "eager"
+                and self.config.indexer_budget % self.config.indexer_compress_ratio == 0):
+            batch, length = inputs_embeds.shape[:2]
+            positions = torch.arange(length + 1, device=inputs_embeds.device)
+            block_mask = torch.equal(causal_mask_mapping["indexed_attention"], positions.expand(batch, -1))
+
+        qsa_mask = None
+        indexer_impl = getattr(self.config, "qsa_indexer_implementation", "eager")
+        if cache is None and (
+            (indexer_impl == "ascendc" and inputs_embeds.device.type == "npu")
+            or (indexer_impl == "triton" and getattr(self.config, "qsa_implementation", "eager") == "flash_attention_2")
+        ):
+            batch, length = inputs_embeds.shape[:2]
+            positions = torch.arange(length + 1, device=inputs_embeds.device)
+            if torch.equal(causal_mask_mapping["indexed_attention"], positions.expand(batch, -1)):
+                qsa_mask = (positions[:-1, None] >= positions[None, :-1]).expand(batch, 1, length, length)
+
         for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            layer_kwargs = kwargs
+            if layer_idx in prefetched:
+                layer_kwargs = dict(kwargs, prefetched_ple_rows=prefetched.pop(layer_idx)().to(ple_input_ids.device).flatten(-2))
+            if qsa_mask is not None and decoder_layer.layer_type != "linear_attention":
+                layer_kwargs = dict(layer_kwargs, qsa_prefix_mask=qsa_mask)
+            elif block_mask and decoder_layer.layer_type != "linear_attention":
+                layer_kwargs = dict(layer_kwargs, qsa_block_mask=True)
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
@@ -1670,7 +1940,7 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
                 conv_mask=conv_mask,
                 cache=cache,
                 ple_input_ids=ple_input_ids,
-                **kwargs,
+                **layer_kwargs,
             )
 
         hidden_states = self.hyper_connection_mixer(hidden_states)
@@ -2587,6 +2857,15 @@ class Qwen4MoeCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
         return self.image_outputs.pooler_output
 
 
+class Qwen4MoeLMHead(nn.Linear):
+    """Run Training's chunked loss inside the same FSDP boundary as the projection."""
+
+    def forward(self, hidden_states, loss_function=None, labels=None):
+        if loss_function is None:
+            return super().forward(hidden_states)
+        return loss_function(hidden_states, self.weight, self.bias, labels)
+
+
 @auto_docstring
 class Qwen4MoeForConditionalGeneration(Qwen4MoePreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
@@ -2600,9 +2879,15 @@ class Qwen4MoeForConditionalGeneration(Qwen4MoePreTrainedModel, GenerationMixin)
     def __init__(self, config: Qwen4MoeConfig):
         super().__init__(config)
         self.model = Qwen4MoeModel(config)
-        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.lm_head = Qwen4MoeLMHead(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.enable_chunk_loss = False
 
         self.post_init()
+
+    def configure_chunk_loss(self, plan):
+        if plan.apply_module != "lm_head":
+            raise ValueError("Qwen4 chunk loss requires apply_module=lm_head")
+        self.enable_chunk_loss = True
 
     @auto_docstring
     def get_video_features(
@@ -2694,13 +2979,18 @@ class Qwen4MoeForConditionalGeneration(Qwen4MoePreTrainedModel, GenerationMixin)
         hidden_states = outputs[0]
 
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
-        logits = self.lm_head(hidden_states)
-
         loss = None
-        if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
-            )
+        if self.enable_chunk_loss and labels is not None:
+            if hidden_states.shape[:2] != labels.shape:
+                raise ValueError("Chunked SFT loss requires logits for the full label sequence")
+            loss = self.lm_head(hidden_states, self.loss_function, labels)
+            logits = None
+        else:
+            logits = self.lm_head(hidden_states)
+            if labels is not None:
+                loss = self.loss_function(
+                    logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
+                )
 
         aux_loss = None
         if output_router_logits:
