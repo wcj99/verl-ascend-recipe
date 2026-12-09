@@ -498,6 +498,11 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         self.value_dim = self.head_v_dim * self.num_v_heads
 
         self.gdn_implementation = getattr(config, "gdn_implementation", "eager")
+        if self.gdn_implementation == "mm_ascendc":
+            # Register the GDN operator before replay resolves its whitelist.
+            from mindspeed_mm.fsdp.ops.gdn.flash_gated_delta_rule import flash_gated_delta_rule
+
+            self.mm_gdn = flash_gated_delta_rule
         self.causal_conv1d_implementation = getattr(config, "causal_conv1d_implementation", "eager")
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.layer_idx = layer_idx
@@ -599,9 +604,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
         if cache is None and self.gdn_implementation == "mm_ascendc":
-            from mindspeed_mm.fsdp.ops.gdn.flash_gated_delta_rule import flash_gated_delta_rule
-
-            core_attn_out, _ = flash_gated_delta_rule(
+            core_attn_out, _ = self.mm_gdn(
                 query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
                 g=g, beta=beta, use_qk_l2norm_in_kernel=True,
                 cu_seqlens=kwargs.get("cu_seq_lens_q"), skip_recompute=False,
@@ -1902,7 +1905,7 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
                 lookup = getattr(embedding.ngram_embedding, "vp_prefetch", None)
                 if lookup is not None:
                     ids = embedding._ngram_ids(ple_input_ids, None, **kwargs)
-                    prefetched[idx] = lookup(ids.to(embedding.ngram_embedding.weight.device))
+                    prefetched[idx] = lookup(ids)
 
         block_mask = False
         if (getattr(self.config, "qsa_id2mask_implementation", "eager") == "triton"

@@ -182,9 +182,11 @@ def _host_vocab_clip_grad_norm(model, modules, max_norm, norm_type, group, *, ke
     """Clip dense and host vocabulary row gradients by one global norm."""
     from fsdp_turbo.training.clip_grads import _reduction_device, clip_grad_by_norm, compute_grad_norm
 
+    for module in modules:
+        module._vp_row_grad.start_replica_sync()
     row_grads = {module.weight: module._vp_row_grad for module in modules}
     dense_parameters = [parameter for parameter in model.parameters() if parameter not in row_grads]
-    dense_norm = compute_grad_norm(dense_parameters, norm_type, group=group)
+    dense_tensor = compute_grad_norm(dense_parameters, norm_type, group=group, return_tensor=True)
 
     device = _reduction_device()
     norm_type = float(norm_type)
@@ -204,7 +206,6 @@ def _host_vocab_clip_grad_norm(model, modules, max_norm, norm_type, group, *, ke
         else:
             sparse_sum += local
 
-    dense_tensor = torch.tensor(dense_norm, dtype=torch.float32, device=device)
     if norm_type == float("inf"):
         total_norm = torch.maximum(dense_tensor, sparse_sum)
     elif norm_type == 2.0:
@@ -212,16 +213,17 @@ def _host_vocab_clip_grad_norm(model, modules, max_norm, norm_type, group, *, ke
     else:
         total_norm = (dense_tensor.pow(norm_type) + sparse_sum).pow(1.0 / norm_type)
 
-    if float(total_norm) == 0.0 or max_norm <= 0.0:
-        return float(total_norm)
-    clip_coefficient = min(float(max_norm / (float(total_norm) + 1e-6)), 1.0)
+    total_norm = float(total_norm)
+    if total_norm == 0.0 or max_norm <= 0.0:
+        return total_norm
+    clip_coefficient = min(max_norm / (total_norm + 1e-6), 1.0)
     if clip_coefficient < 1.0:
-        clip_grad_by_norm(dense_parameters, max_norm, float(total_norm), keep_on_device=keep_on_device)
+        clip_grad_by_norm(dense_parameters, max_norm, total_norm, keep_on_device=keep_on_device)
         for module in modules:
             gradient = module._vp_row_grad.pending()
             if gradient is not None:
                 gradient.values().mul_(clip_coefficient)
-    return float(total_norm)
+    return total_norm
 
 
 def host_vocab_row_grads(model: torch.nn.Module) -> dict[torch.nn.Parameter, VocabRowGrad]:

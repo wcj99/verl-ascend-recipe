@@ -55,12 +55,20 @@ def _prepare_lookup(
     shape = input_ids.shape
     plan = getattr(module, "_vp_plan", None)
     inverse = None
+    # Route only distinct IDs on the host mesh. Keep the inverse on the
+    # requesting device so expansion and duplicate gradient sums stay there.
+    weight_device = module.weight.device
     if plan is not None and plan.dedup:
-        input_ids, inverse = torch.unique(input_ids.reshape(-1), sorted=True, return_inverse=True)
+        keys = input_ids.reshape(-1)
+        if module.num_embeddings <= torch.iinfo(torch.int32).max:
+            keys = keys.int()
+        input_ids, inverse = torch.unique(keys, sorted=True, return_inverse=True)
+    if plan is not None and plan.host_by_cpu:
+        input_ids = input_ids.to(weight_device)
 
     def restore(rows: torch.Tensor) -> torch.Tensor:
         if inverse is not None:
-            rows = _ExpandRows.apply(rows, inverse)
+            rows = _ExpandRows.apply(rows.to(inverse.device), inverse)
         return rows.view(*shape, module.embedding_dim)
 
     vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)

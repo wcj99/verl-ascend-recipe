@@ -123,8 +123,12 @@ def compute_grad_norm(
     parameters: Union[list, torch.Tensor],
     norm_type: Union[int, float] = 2.0,
     group: Optional[torch.distributed.ProcessGroup] = None,
-) -> float:
+    *,
+    return_tensor: bool = False,
+) -> float | torch.Tensor:
     """Compute the total p-norm of gradients across parameters.
+
+    Set return_tensor to retain the device scalar without synchronizing the host.
 
     The L2 norm is batched via ``torch._foreach_norm`` (no full FP32 copy
     of the gradients); other p-norms upcast to FP32 per parameter.
@@ -177,7 +181,7 @@ def compute_grad_norm(
         grouped_groups[sig] = shard_groups
 
     if not grouped_groups:
-        return 0.0
+        return torch.zeros((), device=dev) if return_tensor else 0.0
 
     norm_type = float(norm_type)
 
@@ -193,7 +197,7 @@ def compute_grad_norm(
             for grp in shard_groups:
                 torch.distributed.all_reduce(local_max, op=torch.distributed.ReduceOp.MAX, group=grp)
             global_max = torch.max(global_max, local_max)
-        return global_max.item()
+        return global_max if return_tensor else global_max.item()
 
     # General p-norm: for each group, sum local ||grad||^p over its members,
     # all-reduce SUM across every sharded dimension, then accumulate across
@@ -222,6 +226,8 @@ def compute_grad_norm(
             torch.distributed.all_reduce(local_sum, op=torch.distributed.ReduceOp.SUM, group=grp)
         total_sum += local_sum
 
+    if return_tensor:
+        return total_sum.pow(1.0 / norm_type)
     return total_sum.item() ** (1.0 / norm_type)
 
 

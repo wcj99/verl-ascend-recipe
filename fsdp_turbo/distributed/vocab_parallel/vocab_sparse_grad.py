@@ -14,8 +14,14 @@
 
 """Owner-local sparse gradients for host-resident vocabulary parameters."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import torch
 from torch import distributed as dist
+
+
+# A single CPU worker preserves collective order across vocabulary tables.
+_replica_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vp-replicas")
 
 
 class VocabRowGrad:
@@ -45,6 +51,7 @@ class VocabRowGrad:
         self._event = None
         self._parts = []
         self._pending = None
+        self._replica_future = None
 
     def add(self, ids: torch.Tensor, values: torch.Tensor) -> None:
         """Append the gradient rows routed to this vocabulary owner."""
@@ -77,8 +84,8 @@ class VocabRowGrad:
             self._event = stream.record_event()
         self._parts.append((host_ids, host_values))
 
-    def pending(self) -> torch.Tensor | None:
-        """Return one coalesced CPU gradient, including any previously materialized rows."""
+    def _local_delta(self) -> torch.Tensor | None:
+        """Finish local/device staging on the calling thread before CPU communication."""
         if self._device_parts:
             ids, values = zip(*self._device_parts)
             rows = torch.cat(ids)
@@ -95,7 +102,6 @@ class VocabRowGrad:
                 merged.index_add_(0, inverse, values)
                 self._offload(rows[keep], merged)
             self._device_parts.clear()
-        previous = self._pending
         delta = None
         if self._parts:
             if self._event is not None:
@@ -112,8 +118,23 @@ class VocabRowGrad:
             )
             delta = gradient.coalesce()
             self._parts.clear()
-        if self.replica_group is not None:
-            delta = self._sum_replicas(delta)
+        return delta
+
+    def start_replica_sync(self) -> None:
+        """Called collectively after the last backward and before dense norm reduction."""
+        if self.replica_group is not None and self._replica_future is None:
+            delta = self._local_delta()
+            self._replica_future = _replica_worker.submit(self._sum_replicas, delta)
+
+    def pending(self) -> torch.Tensor | None:
+        previous = self._pending
+        if self._replica_future is not None:
+            future, self._replica_future = self._replica_future, None
+            delta = future.result()
+        else:
+            delta = self._local_delta()
+            if self.replica_group is not None:
+                delta = self._sum_replicas(delta)
         if delta is not None:
             self._pending = delta if previous is None else (previous + delta).coalesce()
         return self._pending
@@ -147,6 +168,9 @@ class VocabRowGrad:
 
     def clear(self) -> None:
         """Discard all gradients at the zero_grad boundary."""
+        if self._replica_future is not None:
+            self._replica_future.result()
+            self._replica_future = None
         self._parts.clear()
         self._device_parts.clear()
         self._pending = None
