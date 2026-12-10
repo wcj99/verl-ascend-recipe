@@ -1,6 +1,6 @@
 # 专家并行
 
-FSDPTurbo面向MoE（Mixture of Experts）模型提供专家并行（Expert Parallel，EP），将专家按专家维切分到多个设备，token通过All-to-All通信分发到持有对应专家的设备上计算。
+FSDPTurbo面向MoE（Mixture-of-Experts）模型提供专家并行（Expert Parallelism，EP），将专家按专家维切分到多个设备，token通过All-to-All通信分发到持有对应专家的设备上计算。
 
 ## 配置方法
 
@@ -26,13 +26,13 @@ distributed:
 | `expert_fully_shard_parallel_size` | 专家FSDP2（EFSDP）并行度，对专家参数进一步全分片 |
 | `ep_plan.apply_modules` | 应用EP的模块列表，支持`model.language_model.layers.{*}.mlp.experts`通配符 |
 | `ep_plan.dispatcher` | 专家计算dispatcher，见下表 |
-| `ep_plan.fixed_router` | 是否使用固定路由 |
+| `ep_plan.fixed_router` | 是否使用固定路由，bool类型，默认值为`false`，仅在`expert_parallel_size > 1`时生效 |
 | `ep_plan.apply_efsdp_modules` | 应用EFSDP的模块列表，要求`expert_parallel_size > 1`；未显式配置时自动取`apply_modules`中以`.experts`结尾的项 |
 | `ep_plan.gradient_divide_factor` | 专家梯度除法因子（特殊并行组合下需手动指定） |
 | `ep_plan.moonep_config` | `dispatcher: moonep` 时的通信、显存与静态形状调优（`MoonEPConfig`），见 [MoonEP dispatcher](#moonep-dispatcher) |
-| `ep_plan.use_fused_ops` | 使能昇腾融合算子：GEMM、Permute、Unpermute、Swiglu |
-| `ep_plan.use_swiglu` | 激活函数是否使用swiglu|
-| `ep_plan.moe_chunk_size` | 使能chunkmoe时，token所需要chunk成的size大小，和moe_num_chunks二选一 |
+| `ep_plan.use_fused_ops` | 使能昇腾融合算子：GEMM、Permute、Unpermute、SwiGLU |
+| `ep_plan.use_swiglu` | 激活函数是否使用SwiGLU |
+| `ep_plan.moe_chunk_size` | 使能chunkmoe时，token所需要chunk成的size，和moe_num_chunks二选一 |
 | `ep_plan.moe_num_chunks` | 使能chunkmoe时，token所需要chunk成的份数，和moe_chunk_size二选一 |
 | `ep_plan.chunk_moe_recompute` | 使能chunkmoe时，是否使能experts部分的重计算 |
 | `ep_plan.enable_ep_balance` | 是否使能EP负载均衡，当前只适用于all2all和allgather dispatcher |
@@ -77,9 +77,9 @@ def ep_forward_fused(self, hidden_states, top_k_index, top_k_weights, *, ep_grou
 
 **约束（`FSDPTurboConfig` 校验期强制）：**
 
-- `expert_parallel_size > 1`，且专家总数能被 EP 并行度整除；
-- `expert_fully_shard_parallel_size: 1`（MoonEP 自己持有专家权重，不能与 EFSDP 叠加），`ep_plan.apply_efsdp_modules` 须留空；
-- 专家权重为 BF16 稠密 `nn.Parameter`，两个矩阵维度均为 128 的倍数；与 MoE 量化（`quantize.moe.*` 转换器、`quant_gmm`）互斥；
+- `expert_parallel_size > 1`，且专家总数能被 EP 并行度整除。
+- `expert_fully_shard_parallel_size: 1`（MoonEP 自己持有专家权重，不能与 EFSDP 叠加），`ep_plan.apply_efsdp_modules` 须留空。
+- 专家权重为 BF16 稠密 `nn.Parameter`，两个矩阵维度均为 128 的倍数；与 MoE 量化（`quantize.moe.*` 转换器、`quant_gmm`）互斥。
 - CUDA 后端要求 EP 组同机且支持 NVLink/NVSwitch 多播，依赖 `moonep==0.0.1`；昇腾后端依赖 `npu_patch` 包（同一个 `moonep` 发行包按昇腾后端构建时提供）。
 
 **静态形状派生：** `tokens_per_rank = data.batch_size * data.max_seq_length / ulysses_parallel_size`，`top_k` 从模型配置（`num_experts_per_token` / `num_experts_per_tok`）自动读取，二者一般不手填。昇腾的对称堆初始化前必须锁定 S/K，派生失败会在 `MoonEPRuntime.finalize` 时报错；CUDA 在首次专家前向推导后锁定。
@@ -101,9 +101,8 @@ def ep_forward_fused(self, hidden_states, top_k_index, top_k_weights, *, ep_grou
 | `trace_sync_enabled` | `false` | 每个标记处同步设备；会串行化流水线，仅调试用 |
 | `vmm_probe_enabled` | `false` | 昇腾 VMM 分配失败时在当前进程内按尺寸扫描，区分单映射上限与进程总上限 |
 | `npu_async_comm` | `false` | 昇腾才读取。为 true 时后端报告支持异步通信，`async_finish` 才会在侧流上跑。该路径尚未在真机验证，失步表现为挂死；步进停住就改回 false |
-| `dispatch_use_udma` / `combine_use_udma` / `prefetch_use_udma` / `grad_reduce_use_udma` | `false` | 昇腾后端将四个布尔值分别传入`npu_patch.Buffer`的同名参数 |
 
-Kimi 路由诊断在 `ep_plan.router_debug`，服务所有 EP dispatcher，默认不设置即关闭：
+Kimi路由诊断在`ep_plan.router_debug`，服务于所有EP dispatcher，默认不设置即关闭：
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
@@ -129,41 +128,18 @@ FSDPTurbo的EP路径要求experts模块持有**3D张量参数**，而非ModuleLi
 - **并行度组合约束**：`expert_parallel_size`需能整除每层专家总数，且`expert_parallel_size × expert_fully_shard_parallel_size ≤ 总设备数`。
 - **专家负载均衡**：训练中可观察路由分布（top-k选择的专家频率），若出现严重不均，可考虑调整模型侧路由温度，或使用`fixed_router`（调试手段：以固定均匀路由替代实际路由，避免负载不均带来的性能与精度问题，仅在`expert_parallel_size > 1`时生效）。
 - **EFSDP**：当专家参数量较大时，开启`apply_efsdp_modules`对专家参数进一步做FSDP2全分片，降低单卡显存占用。
-- **a2a同步点缓存**：`all2all`、`mc2`与`chunkmoe` dispatcher在前向缓存a2a split sizes。激活重计算的重放路径直接复用缓存（跳过计数、EP all-gather与D2H同步），`mc2`的backward权重梯度GMM复用device侧每专家token总数作为`group_list`（免去host求和与pageable H2D同步）。由`distributed.ep_plan.reuse_dispatch_splits`控制（默认关闭），详见[激活重计算](recompute.md)。`ep_balance`开启时`all2all`路径的preprocess走负载均衡接口，不经过该缓存。
-- **ChunkMoE输出长度**：接收缓冲区的token数作为`repeat_interleave`的`output_size`，避免从device上的重复次数读取动态输出长度。该路径同样支持空chunk。
-
-## ChunkMoE共享专家首尾通信掩盖
-
-DeepSeek-V4.1通过`enable_shared_expert_overlap`显式控制ChunkMoE共享专家重叠，默认关闭。FSDPTraining在训练YAML的`model`段读取该开关并传给模型，无需修改模型JSON。
-开启时选择`SharedExpertOverlapMoE`，其前向直接将共享专家计算拆成两个阶段；关闭时沿用普通MoE路径，不执行共享专家重叠回调。
-开启后采用以下调度：
-
-- 首组chunk发起dispatch后、等待接收结果前，执行共享专家的W1和W3投影。
-- 最后一组chunk发起combine后、等待返回结果前，执行共享专家的裁剪SwiGLU和W2投影。
-- 等待路由分支完成后，将两分支按原路径转换为FP32相加，再转换回输入dtype。
-
-每次完整MoE前向只在首组dispatch和末组combine处执行共享专家计算。
-沿用现有计算流和异步通信，不新增设备流，不改变路由专家集合通信的顺序与次数。
-外层FFN重计算重新建立局部中间状态并重放同一调度；本实现未调整反向通信调度。
-
-调度条件：
-
-- `enable_shared_expert_overlap: true`，EP dispatcher为`chunkmoe`，`chunk_moe_recompute: false`。外层FFN重计算重放相同首尾调度；直接传入回调与内部pair重计算的非法组合仍报错。
-- CP下关闭共享专家token分块，且`shared_experts`保持原始Expert类，没有独立forward包装或模块hooks；可以在外层layer或FFN配置FSDP、重计算和激活卸载。
-- 调用方负责满足上述配置约定；没有额外的初始化兼容性检查，不满足条件时应关闭此开关。
-
-共享gate/up的FP32激活存活时间会延长，实际显存峰值和吞吐收益需在目标设备验证。
+- **a2a同步点缓存**：`all2all`与`mc2` dispatcher在前向缓存a2a split sizes。激活重计算的重放路径直接复用缓存（跳过计数、EP all-gather与D2H同步），`mc2`的backward权重梯度GMM复用device侧每专家token总数作为`group_list`（免去host求和与pageable H2D同步）。由`distributed.ep_plan.reuse_dispatch_splits`控制（默认关闭），详见[激活重计算](recompute.md)。`ep_balance`开启时`all2all`路径的preprocess走负载均衡接口，不经过该缓存。
 
 ## 负载均衡接口
 
-负载均衡的初始化、路由重排、重复专家权重通信和梯度累加统一位于
+负载均衡的初始化、路由重排、冗余专家权重通信和梯度累加统一位于
 `fsdp_turbo/distributed/expert_parallel/ep_balance/`。配置方式保持不变，
 `enable_ep_balance` 当前支持 `all2all` 和 `allgather`。
 
 - `initialize_ep_balance(module, ep_group, max_dup_experts_num)`：初始化模块的均衡策略，保留已有策略。
 - `strategy.prepare_all2all(top_k_index)`：返回重排后的路由、permute 元数据和通信 splits。
 - `strategy.prepare_allgather(top_k_index)`：返回已收集的路由、本地专家数（含重复槽位）和各专家 token 数。
-- `EPBalanceWeights(strategy, gate_up_weights)`：保存本次 forward 的重复权重缓冲区，并启动 gate/up 权重通信；
+- `EPBalanceWeights(strategy, gate_up_weights)`：保存本次 forward 的重复权重缓冲区，并启动 gate/up 权重通信。
   `strategy=None` 时直接返回原权重，不进行通信。
 
 Dispatcher 只需要接收接口返回的变量，不直接访问 planner、executor 或注册 hook：

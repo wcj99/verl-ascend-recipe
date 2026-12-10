@@ -37,7 +37,7 @@ optimizer:
 |---|---|
 | `optimizer_type` | 设为`AdamWSwap`即启用优化器状态交换 |
 | `backend` | 可选，优化器状态卸载后端：`local`（默认，pinned CPU 内存）或 `bigmemory`（远端 DRAM 池，需同时配置顶层的 `dram_pool` 与 `region.optimizer`） |
-| `mem_fraction_static` | 批量回装时允许使用的空闲显存比例，默认`0.9` |
+| `mem_fraction_static` | 批量回装时允许使用的空闲显存比例，类型float，取值范围0~1（超出1无预留余量、过小则频繁回装），默认`0.9` |
 | `state_keys` | 可选，参与交换的优化器状态键列表，缺省使用AdamWSwap内部默认（AdamW为`exp_avg`、`exp_avg_sq`） |
 | `param_prefetch` | 可选，参与交换的参数预加载配置，缺省使用AdamWSwap内部默认（不提前加载） |
 | `prefetch_states_at_backward` | 可选，触发states提前回装的module名模式（backward pre-hook），缺省为`null`（仅在`step()`内回装） |
@@ -109,7 +109,7 @@ optimizer:
 
 1. 全部交换参数按`param numel`**升序**排序后按预算切块：首块最小，唯一必然暴露的首块H2D尺寸最小；越往后块的计算与传输同步爬升，大参数不再前移挤占计算窗口。
 2. 块内累计不超过预算，实际块预算取`min(swap_chunk_numel, swap_numel // 2)`——ping-pong下相邻两块states同时驻留device，预算须容纳两倍。碎参数聚成多参数块，numel超过预算的大参数独占一块。
-3. 每块执行`wait本块H2D→发射下一块H2D→本块adamw→异步D2H`：下一块H2D的传输被本块adamw计算掩盖（ping-pong双缓冲），D2H无消费者等待，与本块/下一块计算天然并发；H2D完成事件仅在确有拷贝入队时记录——空载块（全被backward预取覆盖或被跳过）若仍记事件，栅栏会把整个预取尾部一并阻塞，使子批等待失效；backward预取覆盖的参数改由子批事件排序（见[backward期states预取](#backward期states预取)），`step()`只等当前块消费的最深子批。
+3. 每块执行“wait本块H2D→发射下一块H2D→本块adamw→异步D2H”：下一块H2D的传输被本块adamw计算掩盖（ping-pong双缓冲），D2H无消费者等待，与本块/下一块计算天然并发；H2D完成事件仅在确有拷贝入队时记录——空载块（全被backward预取覆盖或被跳过）若仍记事件，栅栏会把整个预取尾部一并阻塞，使子批等待失效；backward预取覆盖的参数改由子批事件排序（见[backward期states预取](#backward期states预取)），`step()`只等当前块消费的最深子批。
 4. 碎参数块的状态拷贝按dtype分组合并为一次`torch._foreach_copy_`（H2D、D2H各一次）；大参数块天然只有少量拷贝，走普通`copy_`。
 
 第4步针对FSDP切分后的host-bound：切分让param数不变而numel变小，per-param的`resize_`/`copy_`/`record_stream`调用成为主要CPU开销，合并拷贝直接减少下发次数。相应地，碎参数不再需要靠大参数的计算窗口来掩盖，因此调度回归为单一升序，不再做中点两段切分。

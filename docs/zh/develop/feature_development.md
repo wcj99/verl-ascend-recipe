@@ -191,7 +191,7 @@ memory:
 
 ## 替换第三方函数（module_patches）
 
-当特性需要替换HuggingFace / PyTorch的函数（如注意力实现、loss计算、模型forward）时，可通过`module_patches`配置完成，无需修改特性代码：
+当特性需要替换Hugging Face/PyTorch的函数（如注意力实现、loss计算、模型forward）时，可通过`module_patches`配置完成，无需修改特性代码：
 
 ```yaml
 module_patches:

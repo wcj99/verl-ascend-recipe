@@ -1,6 +1,6 @@
 # 模型性能调优
 
-本文档介绍FSDPTurbo训练性能调优方法，从性能分析、通信优化、内存优化、量化加速与MoE专项五个维度展开。
+本文档介绍FSDPTurbo训练性能调优方法，从性能分析、通信优化、显存优化、量化加速与MoE专项五个维度展开。
 
 ## 性能分析方法
 
@@ -25,7 +25,7 @@ MoE模型使用该开关时须同时开启`ep_plan.fixed_router: true`：零填�
 router权重置零，top-k路由退化到固定专家集合，导致专家并行（Expert Parallelism，EP）负载严重失衡甚至OOM。
 固定均匀路由与权重数值无关，可保持a2a负载均衡。
 
-开启`fsdp_plan.cpu_offload`时，参数分片在CPU上物化、buffer留在计算设备，
+此外，开启`fsdp_plan.cpu_offload`时，参数分片在CPU上物化、buffer留在计算设备，
 与offload语义一致；其他场景物化在加速器上。
 
 ## 通信优化

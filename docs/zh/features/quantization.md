@@ -61,12 +61,12 @@ output = mx_quant_group_gemm(inputs, weight, group_list, quant_config)
 ```
 
 此入口保留输入量化、权重双轴量化、W4A8转换和LP-AG权重复用流程，
-底层算子经`fsdp_turbo.ops.quantize`分发。启用重计算时，调用方可传入
+底层算子经`fsdp_turbo.ops.quantize`分发。此外，启用重计算时，调用方可传入
 `weight_owner`和`weight_attr`；使用LP-AG的`PostQuantWeight`时，这两个参数必须提供。
 `fsdp_turbo/ops/npu/mx_grouped_matmul.py::MxGroupedMatmul.backward()`从
 `torchao.distributed`导入`resolve_live_post_quant_weight()`，切换权重阶段后定位当前权重。
 该分组量化计算需要NPU后端。
-优化器仍通过`fsdp_turbo.quantization.hook_optimizer_step()`清理框架持有的缓存。
+相应地，优化器仍通过`fsdp_turbo.quantization.hook_optimizer_step()`清理框架持有的缓存。
 
 W4A8分支中，`mx_to_block_mx_quant()`依次返回量化权重、-1轴scale、-2轴scale。
 Linear权重采用`[N,K]`布局，前向使用-1轴scale；GMM权重采用`[E,K,N]`布局，
@@ -136,8 +136,8 @@ W4A8 的 `w4a8_moe_filter` 按完整专家模块名匹配，
 
 W4A16 目前只支持 `block_size=32`，且保留“不支持无梯度 forward”的限制。
 W8A16的`block_size`取32/64/128。W8A16的MoE转换要求out_first融合权重
-布局（`gate_up_proj [E, 2N, K]`、`down_proj [E, N, K]`），只执行prepare；
-dense的prepare把`nn.Linear`类交换为`MXFP8LinearQAT`，convert将权重
+布局（`gate_up_proj [E, 2N, K]`、`down_proj [E, N, K]`），只执行prepare。
+dense的prepare把`nn.Linear`类替换为`MXFP8LinearQAT`，convert将权重
 固化到MXFP8网格。
 W4A8 默认执行 prepare；`extra_args.w4a8_step: convert` 恢复原 forward，
 `extra_args.quantize_weights` 控制是否固化并冻结权重。这里的 convert 指
@@ -146,8 +146,8 @@ W4A8 导出步骤，与其他配置通过 `quantize_` 转换模块不是同一�
 `fsdp_turbo_config.py::validate_quantization_config` 在配置初始化时计算
 `_recompute_aware` 并校验 W4A16 块大小、布局和 EP 组合。
 低精度 all-gather 仅用于 MX 计算路径，不用于纯 W4A16/W8A16/W4A8 QAT。
-专家FSDP分片数不大于1时，MoE的LP-AG权重对无法经钩子填充，MoE转换在
-运行期回退jit量化；普通Linear的LP-AG不受影响。
+专家FSDP分片数不大于1时，MoE的LP-AG权重对无法经hook填充，MoE转换在
+运行期回退JIT量化；普通Linear的LP-AG不受影响。
 
 ## 与专家并行的调用顺序
 

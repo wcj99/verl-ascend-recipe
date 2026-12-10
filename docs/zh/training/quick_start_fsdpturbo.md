@@ -43,7 +43,7 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
 
     方式一：通过HuggingFace获取
 
-    ```output
+    ```shell
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/config.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/generation_config.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/merges.txt
@@ -87,11 +87,11 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
     cd ../..
     ```
 
-完整模型目录应包含模型配置、Tokenizer配置和全部权重文件。
+完整模型目录应包含模型配置、分词器配置和全部权重文件。
 
 ### 数据集准备
 
-FSDPTurbo数据加载基于HuggingFace `datasets`实现，支持本地数据文件或HuggingFace Hub数据集，训练任务启动时完成加载与Tokenize，无需提前转换为Megatron Indexed Dataset。
+FSDPTurbo数据加载基于HuggingFace `datasets`实现，支持本地数据文件或HuggingFace Hub数据集，训练任务启动时完成加载与分词，无需提前转换为Megatron Indexed Dataset。
 
 获取数据集，可通过HuggingFace或ModelScope获取公开数据集（择一获取），例如Alpaca数据集（`.parquet`格式）：
 
@@ -219,7 +219,7 @@ cd ..
     vi examples/qwen3_5/config.yaml
     ```
 
-2. 修改并保存微调参数配置。与预训练相比，主要调整优化器与数据配置：
+2. 修改并保存微调参数配置，与预训练相比，主要调整优化器与数据配置：
 
     ```yaml
     # --- 优化器配置（微调学习率更小）---
@@ -280,7 +280,7 @@ cd ..
 | `ulysses_parallel_size` | Ulysses上下文并行大小 | `1`                           |
 | `expert_parallel_size` | 专家并行大小（Dense模型配置为`1`） | `1`                           |
 | `recompute` | 是否启用激活重计算，以计算开销换取显存空间 | `true`                        |
-| `batch_size` | 单卡训练batch size | `1`                           |
+| `batch_size` | 单卡训练批处理大小 | `1`                           |
 | `gradient_accumulation_steps` | 梯度累积步数 | `1`                           |
 | `max_steps` | 最大训练步数 | `2000`                        |
 

@@ -6,7 +6,7 @@
 
 ### 依赖版本有什么要求？
 
-Python >= 3.10（推荐3.11及以上）、PyTorch >= 2.9.0、transformers >= 5.2.0；NPU环境还需配套版本的torch_npu（与PyTorch同版本）与Triton-Ascend >= 3.2.2。完整依赖清单与已验证版本组合见[软件安装](./training/install_guide.md)。
+Python >= 3.10（推荐3.11及以上）、PyTorch >= 2.9.0、transformers >= 5.2.0；NPU环境还需配套版本的TorchNPU（与PyTorch同版本）与Triton-Ascend >= 3.2.2。完整依赖清单与已验证版本组合见[软件安装](./training/install_guide.md)。
 
 ### NPU环境报CANN/驱动相关错误怎么办？
 
@@ -69,7 +69,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 NODE_RANK=1 bas
 
 ## 并行策略
 
-### 配置了`data_parallel_size`为什么不生效？
+### 配置了data_parallel_size为什么不生效？
 
 `data_parallel_size`与`expert_data_parallel_size`为自动推导项，配置值会被覆盖：
 

@@ -1,6 +1,6 @@
 # 上下文并行
 
-FSDPTurbo支持Ulysses、KV AllGather等上下文并行（Context Parallelism，CP），将序列维切分到多个设备，支持超长序列训练。Kimi K3还支持KCP与Hybrid P2P；对带有线性注意力（KDA）层的混合模型（如GLM-5.3-Flash），KDA层可走KCP，两类注意力共用同一个CP域。
+FSDPTurbo支持Ulysses、KV-AllGather等上下文并行（Context Parallelism，CP），将序列维切分到多个设备，支持超长序列训练。Kimi K3还支持KCP与Hybrid P2P；对带有线性注意力（KDA）层的混合模型（如GLM-5.3-Flash），KDA层可走KCP，两类注意力共用同一个CP域。
 
 ## 配置方法
 
@@ -27,7 +27,7 @@ distributed:
 
 ## 参数说明
 
-### `distributed`一级参数
+### distributed一级参数
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -36,7 +36,7 @@ distributed:
 | `kv_allgather_parallel_size` | `int` | `1` | KV AllGather上下文并行度 |
 | `kda_p2p_parallel_size` | `int` | `1` | Hybrid P2P的KDA P2P并行度（K） |
 
-### `distributed.cp_plan`参数
+### distributed.cp_plan参数
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -149,7 +149,7 @@ DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地
 | 模式 | 配置 | 说明 |
 |---|---|---|
 | 仅Ulysses | `kv_allgather_parallel_size: 1`，`ulysses_parallel_size: U` | 现有路径；每rank持有连续序列分片，Q做head/seq all-to-all |
-| 仅KV-AllGather | `kv_allgather_parallel_size: K`，`ulysses_parallel_size: 1` | 扁平kvallgather；每rank持有两段macro chunk，只gather KV |
+| 仅KV-AllGather | `kv_allgather_parallel_size: K`，`ulysses_parallel_size: 1` | 扁平KV-AllGather；每rank持有两段macro chunk，只gather KV |
 | 组合 | `kv_allgather_parallel_size: K`，`ulysses_parallel_size: U` | 先Ulysses all-to-all，再跨K轴gather KV |
 
 组合模式示例（8机64卡、512k、CP=32）：
