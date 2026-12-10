@@ -12,6 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from fsdp_turbo.memory.swap_optimizer.swap_optimizer import AdamWSwap
+from fsdp_turbo.memory.swap_optimizer.swap_optimizer import AdamWSwap, register_optimizer_state_prefetch
 
-__all__ = ["AdamWSwap"]
+__all__ = ["AdamWSwap", "register_optimizer_state_prefetch"]
