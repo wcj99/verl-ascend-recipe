@@ -55,10 +55,11 @@ def vision_flash_attention(
     value: torch.Tensor,
     *,
     sequence_ends: tuple[int, ...] | None = None,
+    attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Use CANN for supported BF16 heads; retain SDPA otherwise on every call."""
+    """Use FlashAttentionScore for supported BF16 heads and eager attention otherwise."""
     if any(tensor.dtype != torch.bfloat16 or tensor.shape[-1] > 512 for tensor in (query, key, value)):
-        return _eager(query, key, value, sequence_ends=sequence_ends)
+        return _eager(query, key, value, sequence_ends=sequence_ends, attention_mask=attention_mask)
     for tensor in (query, key, value):
         _validate_kernel_input(tensor)
     unbatched = sequence_ends is None and query.ndim == 3
@@ -75,7 +76,7 @@ def vision_flash_attention(
         input_layout="BSND" if sequence_ends is None else "TND",
         pse=None,
         padding_mask=None,
-        atten_mask=None,
+        atten_mask=None if attention_mask is None else (~attention_mask)[None, None].contiguous(),
         scale=1.0 / sqrt(query.shape[-1]),
         keep_prob=1.0,
         pre_tockens=_FULL_SEQUENCE_TOKENS,

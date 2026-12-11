@@ -30,6 +30,7 @@ class OpsPolicyConfig:
 class OpsConfig:
     """Per-operator backend selections and fallback policy."""
 
+    add_rms_norm: Backend | None = None
     block_sparse_attention: Backend | None = None
     block_sparse_attention_tnd: Backend | None = None
     clipped_swiglu: Backend | None = None
@@ -45,6 +46,7 @@ class OpsConfig:
     mhc_post: Backend | None = None
     mhc_pre_sinkhorn: Backend | None = None
     mhc_pre_sinkhorn_premix: Backend | None = None
+    moe_topk_softmax: Backend | None = None
     mx_to_block_mx_quant: Backend | None = None
     partial_rope: Backend | None = None
     quant_lightning_indexer_v2: Backend | None = None

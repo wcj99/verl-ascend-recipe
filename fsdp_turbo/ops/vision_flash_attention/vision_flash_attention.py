@@ -26,13 +26,22 @@ def vision_flash_attention(
     value: torch.Tensor,
     *,
     sequence_ends: tuple[int, ...] | None = None,
+    attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Full bidirectional attention, isolated per batch item or packed image.
 
     BSND inputs [B,S,N,D] allow different query and key/value lengths.
+    For BSND, a boolean [Sq,Sk] mask selects allowed query-key pairs.
     Three-dimensional inputs require identical shapes: [S,N,D] for one image,
     or packed [T,N,D] with cumulative ``sequence_ends`` (no leading zero).
     """
+    if attention_mask is not None and (
+        query.ndim != 4
+        or key.ndim != 4
+        or attention_mask.dtype != torch.bool
+        or attention_mask.shape != (query.shape[1], key.shape[1])
+    ):
+        raise ValueError("attention_mask must be a boolean [Sq,Sk] tensor for BSND inputs")
     if query.ndim == 4:
         if sequence_ends is not None:
             raise ValueError("sequence_ends is only valid for packed [T,N,D] inputs")
@@ -60,4 +69,5 @@ def vision_flash_attention(
         key,
         value,
         sequence_ends=sequence_ends,
+        attention_mask=attention_mask,
     )
