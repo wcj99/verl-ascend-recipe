@@ -62,6 +62,10 @@ from transformers.utils.import_utils import is_torchdynamo_exporting
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.rope import rope
+from fsdp_turbo.distributed.context_parallel.batch import pad_tensor_to_group
+from fsdp_turbo.distributed.context_parallel.communication import (
+    gather_forward_split_backward, split_forward_gather_backward,
+)
 from transformers.vision_utils import (
     get_vision_attention_seqlens,
     get_vision_interpolation_indices_and_weights,
@@ -501,11 +505,6 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         self.value_dim = self.head_v_dim * self.num_v_heads
 
         self.gdn_implementation = getattr(config, "gdn_implementation", "eager")
-        if self.gdn_implementation == "mm_ascendc":
-            # Register the GDN operator before replay resolves its whitelist.
-            from mindspeed_mm.fsdp.ops.gdn.flash_gated_delta_rule import flash_gated_delta_rule
-
-            self.mm_gdn = flash_gated_delta_rule
         self.causal_conv1d_implementation = getattr(config, "causal_conv1d_implementation", "eager")
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.layer_idx = layer_idx
@@ -553,6 +552,16 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ):
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
+        group = getattr(self, "ulysses_group", None)
+        if group is not None:
+            if cache is not None or self.causal_conv1d_implementation != "ascendc" or self.gdn_implementation != "ascendc":
+                raise ValueError("Qwen4 GDN CP requires AscendC convolution and GDN without a cache.")
+            from fsdp_turbo.modules.gated_delta_net import (
+                ulysses_gdn_all_to_all_heads, ulysses_gdn_all_to_all_output,
+                ulysses_gdn_get_conv_params, ulysses_gdn_slice_a_log_dt_bias,
+            )
+            full_len = hidden_states.size(1)
+            hidden_states = split_forward_gather_backward(pad_tensor_to_group(hidden_states, group, dim=1), group, dim=1)
 
         # Set up dimensions for reshapes later
         batch_size, seq_len, _ = hidden_states.shape
@@ -569,17 +578,28 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
 
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
+        key_dim, value_dim = self.key_dim, self.value_dim
+        num_k, num_v = self.num_k_heads, self.num_v_heads
+        conv_weight, conv_bias = self.conv1d.weight, self.conv1d.bias
+        if group is not None:
+            mixed_qkv, b, a, shard = ulysses_gdn_all_to_all_heads(
+                self, mixed_qkv, b, a, batch_size, seq_len, group, group.size(),
+            )
+            key_dim, value_dim = shard["local_key_dim"], shard["local_value_dim"]
+            num_k, num_v = shard["local_num_k_heads"], shard["local_num_v_heads"]
+            conv_weight, conv_bias = ulysses_gdn_get_conv_params(self, group.rank(), key_dim, value_dim)
+            mixed_qkv, b, a = mixed_qkv[:, :full_len].contiguous(), b[:, :full_len], a[:, :full_len]
 
         if cache is None and self.causal_conv1d_implementation == "ascendc":
             from fsdp_turbo.ops.causal_conv1d import causal_conv1d
 
             mixed_qkv, _ = causal_conv1d(
                 mixed_qkv,
-                self.conv1d.weight.squeeze(1).T,
-                self.conv1d.bias,
+                conv_weight.squeeze(1).T,
+                conv_bias,
                 activation=self.activation,
                 cu_seqlens=kwargs.get("cu_seq_lens_q"),
-                head_num=2 * self.num_k_heads + self.num_v_heads,
+                head_num=2 * num_k + num_v,
                 implementation="ascendc",
             )
         else:
@@ -590,28 +610,23 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
         query, key, value = torch.split(
             mixed_qkv,
             [
-                self.key_dim,
-                self.key_dim,
-                self.value_dim,
+                key_dim,
+                key_dim,
+                value_dim,
             ],
             dim=-1,
         )
 
-        query = query.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        key = key.reshape(batch_size, seq_len, -1, self.head_k_dim)
-        value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+        query = query.reshape(batch_size, -1, num_k, self.head_k_dim)
+        key = key.reshape(batch_size, -1, num_k, self.head_k_dim)
+        value = value.reshape(batch_size, -1, num_v, self.head_v_dim)
 
         beta = b.sigmoid()
         # If the model is loaded in fp16, without the .float() here, A might be -inf
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        g = (-self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias) if group is None
+             else ulysses_gdn_slice_a_log_dt_bias(self, a, group.rank(), num_v))
 
-        if cache is None and self.gdn_implementation == "mm_ascendc":
-            core_attn_out, _ = self.mm_gdn(
-                query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2),
-                g=g, beta=beta, use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.get("cu_seq_lens_q"), skip_recompute=False,
-            )
-        elif cache is None and self.gdn_implementation == "ascendc":
+        if cache is None and self.gdn_implementation == "ascendc":
             from fsdp_turbo.ops.gdn import chunk_gdn
 
             if self.num_v_heads != self.num_k_heads:
@@ -707,12 +722,16 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
             cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
         # reshape input data into 2D tensor
+        if group is not None:
+            core_attn_out = ulysses_gdn_all_to_all_output(pad_tensor_to_group(core_attn_out, group, dim=1), group)
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
         output = self.out_proj(core_attn_out)
+        if group is not None:
+            output = gather_forward_split_backward(output, group, dim=1)[:, :full_len]
         return output
 
 
@@ -1083,7 +1102,12 @@ class Qwen4MoeTextPLELayer(nn.Module):
         if conv_mask is not None:
             gated_value = apply_mask_to_padding_states(gated_value, conv_mask)
             gated_value_normed = apply_mask_to_padding_states(gated_value_normed, conv_mask)
-        output = gated_value + self._short_conv(gated_value_normed, cache, **kwargs)
+        lengths = kwargs.get("packed_lengths")
+        if lengths is None:
+            conv_out = self._short_conv(gated_value_normed, cache, **kwargs)
+        else:
+            conv_out = torch.cat([self._short_conv(doc, None) for doc in gated_value_normed.split(lengths, dim=1)], dim=1)
+        output = gated_value + conv_out
         return output
 
 
@@ -1617,6 +1641,22 @@ class Qwen4MoeTextAttention(nn.Module):
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        lengths = kwargs.pop("packed_lengths", None)
+        if lengths is not None:
+            # Compression groups and causal token indices are document-local.
+            parts = []
+            start = 0
+            for length in lengths:
+                end = start + length
+                doc_kwargs = {k: v for k, v in kwargs.items() if k not in ("cu_seq_lens_q", "seq_idx", "qsa_prefix_mask")}
+                if kwargs.get("qsa_prefix_mask") is not None:
+                    doc_kwargs["qsa_prefix_mask"] = kwargs["qsa_prefix_mask"][..., start:end, start:end].contiguous()
+                mask = attention_mask[:, start:end + 1] - attention_mask[:, start:start + 1]
+                part, _ = self.forward(hidden_states[:, start:end], tuple(x[:, start:end] for x in position_embeddings),
+                                       attention_mask=mask, **doc_kwargs)
+                parts.append(part)
+                start = end
+            return torch.cat(parts, dim=1), None
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
@@ -1655,6 +1695,11 @@ class Qwen4MoeTextAttention(nn.Module):
             )
 
         if getattr(self.config, "qsa_implementation", "eager") == "flash_attention_2":
+            group = getattr(self, "ulysses_group", None)
+            if group is not None:
+                query_states, key_states, value_states = (
+                    split_forward_gather_backward(x, group, dim=1) for x in (query_states, key_states, value_states)
+                )
             import torch_npu
 
             blocked = ~attention_mask if attention_mask.dtype == torch.bool else attention_mask.ne(0)
@@ -1670,6 +1715,8 @@ class Qwen4MoeTextAttention(nn.Module):
                 sparse_mode=0,
                 inner_precise=2,
             )[0].transpose(1, 2)
+            if group is not None:
+                attn_output = gather_forward_split_backward(attn_output, group, dim=2)
             attn_weights = None
         else:
             attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -1803,7 +1850,15 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
         hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "attention")
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+        cp_group = getattr(self, "cp_group", None)
+        if cp_group is not None:
+            full_length = hidden_states.shape[1]
+            hidden_states = split_forward_gather_backward(
+                pad_tensor_to_group(hidden_states, cp_group, dim=1), cp_group, dim=1,
+            )
         hidden_states = self.mlp(hidden_states)
+        if cp_group is not None:
+            hidden_states = gather_forward_split_backward(hidden_states, cp_group, dim=1)[:, :full_length]
 
         hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "mlp")
         return hidden_states
@@ -1884,7 +1939,10 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
             }
 
             causal_mask_mapping = {
-                "indexed_attention": create_compression_mask(**mask_kwargs, **kwargs),
+                "indexed_attention": create_compression_mask(
+                    **mask_kwargs, group_size=self.config.indexer_compress_ratio,
+                    **{k: v for k, v in kwargs.items() if k != "cu_seq_lens_q" or "packed_lengths" not in kwargs},
+                ),
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
 
@@ -2169,8 +2227,9 @@ class Qwen4MoeVisionAttention(nn.Module):
         else:
             # Other implementations: Process each chunk separately
             lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+            lengths = lengths.tolist()
             splits = [
-                torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)
+                torch.split(tensor, lengths, dim=2) for tensor in (query_states, key_states, value_states)
             ]
 
             attn_outputs = [
@@ -2286,6 +2345,9 @@ class Qwen4MoeVisionModel(Qwen4MoePreTrainedModel):
         )
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
+        # Read split sizes on the host without synchronizing the NPU in every vision block.
+        if cu_seqlens.device.type == "npu" and is_flash_attention_requested(self.config):
+            cu_seqlens = cu_seqlens.cpu()
 
         hidden_states = self.patch_embed(hidden_states)
         pos_embeds = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
@@ -2640,6 +2702,7 @@ class Qwen4MoeModel(Qwen4MoePreTrainedModel):
             # If we do not have input_ids but have ple, we need to revert the embeddings to find back the ids
             ple_input_ids = input_ids if input_ids is not None else self.language_model.reverse_embedding(inputs_embeds)
 
+        boundaries = kwargs.pop("cu_seqlens", None)
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
             mm_encoder_outputs["image"] = self.get_image_features(
@@ -2680,6 +2743,19 @@ class Qwen4MoeModel(Qwen4MoePreTrainedModel):
                 mm_token_type_ids=mm_token_type_ids,
             )
 
+        if boundaries is not None:
+            if inputs_embeds.size(0) != 1 or cache is not None:
+                raise ValueError("Qwen4 packed training requires one packed row and no cache.")
+            offsets = boundaries.reshape(-1).to(device=inputs_embeds.device, dtype=torch.long)
+            if offsets.numel() < 2 or offsets[0] != 0 or offsets[-1] != inputs_embeds.size(1) or (offsets.diff() <= 0).any():
+                raise ValueError("Invalid packed offsets for the input sequence.")
+            kwargs["cu_seq_lens_q"] = offsets
+            kwargs["packed_lengths"] = offsets.diff().tolist()
+            kwargs["seq_idx"] = torch.bucketize(
+                torch.arange(inputs_embeds.size(1), device=inputs_embeds.device), offsets[1:-1], right=True
+            ).to(torch.int32).unsqueeze(0)
+            if attention_mask is not None:
+                attention_mask = attention_mask.ne(0)
         outputs = self.language_model(
             input_ids=None,
             position_ids=position_ids,
@@ -2909,6 +2985,23 @@ class Qwen4MoeForConditionalGeneration(Qwen4MoePreTrainedModel, GenerationMixin)
             raise ValueError("Qwen4 chunk loss requires apply_module=lm_head")
         self.enable_chunk_loss = True
 
+    def configure_context_parallel(self, *, cp_group, ulysses_group):
+        """Shard recurrent attention, indexed attention heads, experts and the LM head."""
+        if cp_group is None or ulysses_group is None:
+            raise ValueError("Qwen4 CP requires explicit CP and Ulysses process groups.")
+        self.cp_group = cp_group
+        if cp_group.size() != ulysses_group.size():
+            raise ValueError("Qwen4 supports pure Ulysses CP only.")
+        for layer in self.model.language_model.layers:
+            layer.cp_group = cp_group
+            if layer.layer_type == "linear_attention":
+                layer.linear_attn.ulysses_group = ulysses_group
+            else:
+                attn = layer.self_attn
+                if attn.config.num_key_value_heads % ulysses_group.size() or attn.config.qsa_implementation != "flash_attention_2":
+                    raise ValueError("Qwen4 indexed CP requires flash_attention_2 and KV heads divisible by CP size.")
+                attn.ulysses_group = ulysses_group
+
     @auto_docstring
     def get_video_features(
         self,
@@ -2999,9 +3092,16 @@ class Qwen4MoeForConditionalGeneration(Qwen4MoePreTrainedModel, GenerationMixin)
         hidden_states = outputs[0]
 
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
+        cp_group = getattr(self, "cp_group", None)
+        if cp_group is not None:
+            if not isinstance(logits_to_keep, int) or logits_to_keep != 0 or cache is not None:
+                raise NotImplementedError("Qwen4 CP requires complete training sequences without a KV cache.")
+            hidden_states = split_forward_gather_backward(
+                pad_tensor_to_group(hidden_states, cp_group, dim=1), cp_group, dim=1,
+            )
         loss = None
         if self.enable_chunk_loss and labels is not None:
-            if hidden_states.shape[:2] != labels.shape:
+            if cp_group is None and hidden_states.shape[:2] != labels.shape:
                 raise ValueError("Chunked SFT loss requires logits for the full label sequence")
             loss = self.lm_head(hidden_states, self.loss_function, labels)
             logits = None
