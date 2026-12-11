@@ -80,7 +80,7 @@ FSDPTurbo在checkpoint外层安装`ActStash`，覆盖`apply_modules`指定的模
 - **模型侧 replay 上下文注册**：模型若在进程级保存跨层共享状态，可调`register_replay_context(fn)`
   注册一个「只在反向 replay 窗口内生效」的上下文。注册工厂在**原始前向**接线时被调用一次，
   它返回的对象必须是可重复进入的（每次重算重新进入），并与 checkpoint 自身的 context_fn 按序嵌套
-  （不替换它，故 mxfp8 相位机与方法级条目仍生效）；`unregister_replay_context(fn)`可注销。
+  （不替换它，故MXFP8相位机与方法级条目仍生效）；`unregister_replay_context(fn)`可注销。
   DeepSeek-V4.1 的`adapter.py`即以此注册 shared_attn 的重算隔离：工厂在前向时抓取
   `SharedAttentionRuntime.snapshot()`，replay 期间在私有副本上读写（`publish` 是唯一写入口），
   退出时恢复 live 状态，见`runtime.py`的`replay_window`。

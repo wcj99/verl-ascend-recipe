@@ -40,9 +40,13 @@ echo 2 > /proc/sys/kernel/randomize_va_space
 
 1. **断点文件反序列化风险**：FSDPTurbo默认使用`torch.distributed.checkpoint`（DCP）保存与加载训练状态；当PyTorch版本低于2.2时，回退为rank 0上的`torch.save` / `torch.load`（见`fsdp_turbo/training/checkpoint.py`）。回退路径因需恢复调度器、DataLoader等非张量状态而使用`weights_only=False`，存在pickle反序列化导致的任意代码执行风险。请务必保障所加载断点来源可信，避免加载被篡改的断点文件使执行机/设备遭到攻击。
 
-2. **模型权重与分词器加载**：FSDPTurbo通过HuggingFace Transformers的`from_pretrained`接口加载模型权重与分词器。若`model` / `tokenizer`配置指向远端仓库（HuggingFace Hub或镜像），请确保网络环境可信、权重来源可信；生产环境建议使用本地路径并事先完成校验（如哈希核对）。
+2. **模型权重与分词器加载**：FSDPTurbo通过Hugging Face Transformers的`from_pretrained`接口加载模型权重与分词器。若`model` / `tokenizer`配置指向远端仓库（Hugging Face Hub或镜像），请确保网络环境可信、权重来源可信；生产环境建议使用本地路径并事先完成校验（如哈希核对）。
 
 3. **Host内存暂存数据**：内存优化特性`swap_activation`（激活值交换）与`swap_optimizer`（优化器状态交换）会将中间数据暂存于Host页锁定内存。多租户共用主机时，请注意进程与内存的隔离管控，避免敏感中间数据被越权访问。
+
+4. **显存快照反序列化风险**：FSDPTurbo生成的显存快照可能采用[Python pickle](https://docs.python.org/3/library/pickle.html)格式。自带分析工具限制了可加载的对象；若使用其他工具直接反序列化来源不明或被篡改的快照，恶意文件可能在加载时执行任意代码。
+
+5. **多模态数据集本地图片访问**：`data.is_multimodal`默认关闭，配置项说明见[训练用户指南](training/user_guide.md#数据与在线打包配置)。开启后，训练进程会按`data.image_column`指定字段中的本地路径读取图片，包括绝对路径。请开发者在接入数据集前审视图片路径及数据来源，避免不可信记录引用训练账号可读的敏感图片，并限制训练账号对无关目录的访问权限。
 
 ## 运行安全声明
 
@@ -56,4 +60,4 @@ echo 2 > /proc/sys/kernel/randomize_va_space
 
 ## 漏洞与问题反馈
 
-如您在使用FSDPTurbo过程中发现任何安全问题（包括但不限于漏洞、功能问题、合规问题），请通过[GitCode Issues](https://gitcode.com/Ascend/FSDPTurbo/issues)提交，我们将及时审视并处理。反馈安全漏洞时请勿在公开渠道披露漏洞细节。
+如在使用FSDPTurbo过程中发现任何安全问题（包括但不限于漏洞、功能问题、合规问题），请通过[GitCode Issues](https://gitcode.com/Ascend/FSDPTurbo/issues)提交，我们将及时审视并处理。反馈安全漏洞时请勿在公开渠道披露漏洞细节。

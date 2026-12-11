@@ -26,7 +26,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 bash run.sh
 | 环境变量 | 说明 |
 |---|---|
 | `LOCAL_RANK` | torchrun设置的本机进程序号，启动时由utils.env.get_local_rank()读取；未设置时返回-1 |
-| `WORLD_SIZE` | torchrun设置的进程总数，未设置时默认取1。VP根据进程总数推导V-FSDP大小和默认梯度除数。进程组已初始化时采用默认进程组的实际大小。 |
+| `WORLD_SIZE` | torchrun设置的进程总数，未设置时默认取1。VP根据进程总数推导V-FSDP大小和默认梯度除数。若进程组已初始化，则WORLD_SIZE以默认进程组的实际大小为准，而非上述默认值1。 |
 |  `HCCL_NPU_SOCKET_PORT_RANGE` | NPU通信socket端口范围（示例脚本中设置为`auto`） |
 | `ASCEND_LAUNCH_BLOCKING` | NPU同步执行开关（示例脚本中设置为`1`，便于调试定位） |
 | `ASCEND_SLOG_PRINT_TO_STDOUT` | NPU日志输出到标准输出（调试用，默认关闭） |
@@ -52,7 +52,7 @@ Kimi 路由诊断已迁到 `ep_plan.router_debug`（`apply_custom_router`、`tar
 | `TASK_QUEUE_ENABLE` | `2` | 任务队列模式，提升通信与计算重叠效率 |
 | `CPU_AFFINITY_CONF` | `1` | CPU亲和性配置，减少进程调度开销 |
 | `MULTI_STREAM_MEMORY_REUSE` | `2` | 多流内存复用，降低显存占用 |
-| `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True` | NPU显存分配器配置，减少显存碎片 |
+| `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True` | NPU显存分配器配置，减少内存碎片 |
 
 示例`run.sh`中的环境变量配置：
 

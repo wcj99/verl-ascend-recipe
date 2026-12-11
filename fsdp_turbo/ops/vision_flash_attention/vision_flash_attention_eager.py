@@ -26,8 +26,17 @@ def vision_flash_attention(
     value: torch.Tensor,
     *,
     sequence_ends: tuple[int, ...] | None = None,
+    attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Evaluate each packed image separately with SDPA, preserving autograd."""
+    """Use a shared window mask or evaluate each packed sequence separately."""
+    if attention_mask is not None:
+        q, k, v = (x.transpose(1, 2) for x in (query, key, value))
+        dtype = torch.promote_types(query.dtype, torch.float32)
+        scores = (q.to(dtype) @ k.to(dtype).transpose(-1, -2)) * q.shape[-1] ** -0.5
+        scores = scores.masked_fill(~attention_mask, -torch.inf)
+        scores = torch.where(attention_mask.any(-1, keepdim=True), scores, 0.0)
+        probs = scores.softmax(-1).masked_fill(~attention_mask, 0.0)
+        return (probs @ v.to(dtype)).to(value.dtype).transpose(1, 2)
     if sequence_ends is None:
         if query.ndim == 3:
             return F.scaled_dot_product_attention(

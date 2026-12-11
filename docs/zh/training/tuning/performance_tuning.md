@@ -1,6 +1,6 @@
 # 模型性能调优
 
-本文档介绍FSDPTurbo训练性能调优方法，从性能分析、通信优化、内存优化、量化加速与MoE专项五个维度展开。
+本文档介绍FSDPTurbo训练性能调优方法，从性能分析、通信优化、显存优化、量化加速与MoE专项五个维度展开。
 
 ## 性能分析方法
 
@@ -25,7 +25,7 @@ MoE模型使用该开关时须同时开启`ep_plan.fixed_router: true`：零填�
 router权重置零，top-k路由退化到固定专家集合，导致专家并行（Expert Parallelism，EP）负载严重失衡甚至OOM。
 固定均匀路由与权重数值无关，可保持a2a负载均衡。
 
-开启`fsdp_plan.cpu_offload`时，参数分片在CPU上物化、buffer留在计算设备，
+此外，开启`fsdp_plan.cpu_offload`时，参数分片在CPU上物化、buffer留在计算设备，
 与offload语义一致；其他场景物化在加速器上。
 
 ## 通信优化
@@ -61,7 +61,7 @@ router权重置零，top-k路由退化到固定专家集合，导致专家并行
 
 MXFP8量化训练可同时降低显存占用与提升计算吞吐：
 
-- 开启`quantization.quantization_plan.quant_format: E4M3`或`HIF8`。
+- 开启`quantization.quantization_plan.quant_format: MXFP8`、`W8A16`、`W4A16`或`W4A8`。
 - 配合`enable_fsdp_low_precision_all_gather: true`降低通信量。
 - MoE模型可额外开启`quant_gmm: true`加速专家计算。
 
@@ -71,7 +71,7 @@ MXFP8量化训练可同时降低显存占用与提升计算吞吐：
 
 | 手段 | 说明 |
 |---|---|
-| Dispatcher选型 | `fused` / `mc2`性能优于`eager`，优先使用；`domino`适用于特定负载模式。 |
+| Dispatcher选型 | `all2all` / `mc2`性能优于默认配置，优先使用；`domino`适用于特定负载模式。 |
 | EFSDP并行度 | 专家参数量大时开启`apply_efsdp_modules`，对专家参数做FSDP2全分片。 |
 | `fixed_router`固定路由 | 调试手段：以固定均匀路由替代实际路由，避免负载不均带来的性能与精度问题，仅在`expert_parallel_size > 1`时生效。 |
 

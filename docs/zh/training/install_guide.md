@@ -106,7 +106,7 @@
    > - 如需使用多个NPU，请根据实际设备编号增加`--device=/dev/davinci<X>`参数。
    > - 镜像默认工作目录为`/FSDPTurbo`，FSDPTurbo源码位于`/FSDPTurbo`。
 
-   **表 2** 参数说明
+   **表2** 参数说明
 
    |参数|说明|
    |---|---|
@@ -215,7 +215,7 @@
    pip3 install -e .
    ```
 
-   基础依赖（torch、torchvision、transformers、datasets、triton等）将随上述命令自动安装。如需使用以下扩展能力，可安装对应的可选依赖：
+   基础依赖（torch、torchvision、transformers、datasets、Triton等）将随上述命令自动安装。如需使用以下扩展能力，可安装对应的可选依赖：
 
    ```shell
    # 安装Qwen3.8等线性注意力模型所需的固定版本依赖
@@ -226,7 +226,7 @@
 
    > [!NOTE]
    >
-   > - `[npu]`可选依赖包含torch_npu和torchao-ascend。若已按步骤3安装配套版本的TorchNPU、按步骤5安装torchao-ascend日包，pip将跳过已满足的依赖，不会重复安装或变更版本。
+   > - `[npu]`可选依赖包含TorchNPU和torchao-ascend。若已按步骤3安装配套版本的TorchNPU、按步骤5安装torchao-ascend日包，pip将跳过已满足的依赖，不会重复安装或变更版本。
    > - torchvision为自动安装的基础依赖，仅多模态（图文）训练需要：纯文本训练不使用，安装后如无需要可执行`pip uninstall torchvision`移除。
    > - 若环境中已安装PyTorch，安装torchvision时需选择与该PyTorch配套的版本（如`torch==2.10.0`对应`torchvision==0.25.0`），否则pip可能因依赖解析变更已安装的PyTorch版本。
 

@@ -22,7 +22,6 @@ import base64
 import io
 import math
 from dataclasses import dataclass
-from urllib.request import urlopen
 
 import numpy as np
 import torch
@@ -108,7 +107,7 @@ def safe_resize(
 
 
 def load_image_bytes(image_record) -> bytes:
-    """Load bytes from a PIL image or an official DeepSeek image record."""
+    """Load PIL, local, or embedded image bytes; reject HTTP(S) URLs."""
     from PIL import Image
 
     if isinstance(image_record, Image.Image):
@@ -140,9 +139,8 @@ def load_image_bytes(image_record) -> bytes:
             if ";base64" not in header:
                 raise ValueError(f"Unsupported data URL encoding: {header}")
             return base64.b64decode(payload)
-        if image_url.startswith(("http://", "https://")):
-            with urlopen(image_url, timeout=30) as response:
-                return response.read()
+        if image_url.lower().startswith(("http://", "https://")):
+            raise ValueError("Remote image URLs are not supported; use a local path or data URL")
         with open(image_url, "rb") as image_file:
             return image_file.read()
 

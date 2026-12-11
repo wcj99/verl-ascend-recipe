@@ -12,15 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
-from typing import List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.optim import AdamW
 
 from fsdp_turbo.utils.log import print_rank
+from fsdp_turbo.utils.str_match import module_name_match
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+    from torch.utils.hooks import RemovableHandle
 
 logger = logging.getLogger(__name__)
+
+
+def register_optimizer_state_prefetch(
+    model: torch.nn.Module,
+    optimizers: "Iterable[torch.optim.Optimizer]",
+    pattern: str,
+    is_last_micro_step: "Callable[[], bool]",
+) -> "RemovableHandle | None":
+    """Prefetch on the first matching module's backward when the accumulation step is final.
+
+    Pass the model whose module names the pattern addresses and the individual optimizers.
+    Optimizers without state prefetch are skipped. Return the hook handle, or None if no hook was installed.
+    """
+    prefetch_states = [opt.prefetch_states_to_device for opt in optimizers if hasattr(opt, "prefetch_states_to_device")]
+    if not prefetch_states:
+        print_rank(logger.warning, "[Swap Optimizer] No optimizer supports state prefetch.")
+        return None
+
+    def prefetch_on_backward(_module, _grad_output):
+        if is_last_micro_step():
+            for prefetch in prefetch_states:
+                prefetch()
+
+    for name, module in model.named_modules():
+        if module_name_match(pattern, name):
+            print_rank(logger.info, f"[Swap Optimizer] Prefetching states at <{name}> during backward.")
+            return module.register_full_backward_pre_hook(prefetch_on_backward)
+    print_rank(logger.warning, f"[Swap Optimizer] No module matches <{pattern}>. States will be loaded in step().")
+    return None
 
 
 def _fmt_bytes(nbytes: int) -> str:

@@ -25,7 +25,7 @@ memory:
 
 | 参数 | 说明 |
 |---|---|
-| `swap_activation` | 激活值交换总开关 |
+| `swap_activation` | 激活值交换总开关，布尔型，默认`false`；`true`开启激活值交换，`false`关闭 |
 | `swap_backend` | 卸载后端：`local`（默认，pinned CPU 内存）或 `bigmemory`（远端 DRAM 池，需同时配置顶层的 `dram_pool`） |
 | `swap_activation_plan.apply_modules` | 应用交换的模块列表，支持`model.layers.{*}`层级通配符。开启交换时该列表不能为空，否则启动报错 |
 | `swap_activation_plan.impl` | `legacy`使用上述`TensorSwapManager`，默认值为`legacy`；`stash`通过autograd保存张量的钩子接入共享交换缓存 |
@@ -35,7 +35,7 @@ memory:
 
 ## 远端卸载后端（bigmemory）
 
-`swap_backend: "bigmemory"` 时，激活值不再落到pinned host，而是直接D2G到远端DRAM池的持久块，反向时G2D回传，路径上没有Host中转**：**
+`swap_backend: "bigmemory"` 时，激活值不再落到pinned Host，而是直接D2G到远端DRAM池的持久块，反向时G2D回传，路径上没有Host中转**：**
 
 下文统一用D2G/G2D表示设备与远端DRAM池之间的搬运；实现中的流沿用D2H/H2D命名（如`d2h_stream` / `h2d_stream`），端点按D2G/G2D方向描述。
 

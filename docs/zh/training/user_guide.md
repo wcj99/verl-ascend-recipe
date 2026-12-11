@@ -84,6 +84,8 @@ FSDPTurbo与HuggingFace Transformers原生训练的主要差异：
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
+| `data.is_multimodal` | `false` | 设为`true`时按多模态对话数据加载，并读取样本中指定图片列的本地图片路径；需提供图像处理器 |
+| `data.image_column` | `"images"` | 多模态样本中存放图片路径的列名 |
 | `data.pack_online` | `false` | 启动期构建pack plan，不落盘；对应Megatron `--pack` |
 | `data.max_documents_per_pack` | `0` | 单个pack最多文档数，`0`表示不限 |
 | `data.pack_oversized_policy` | `"error"` | 超长文档策略：`error`报错，`skip`跳过，`truncate`截断到`max_seq_length` |
