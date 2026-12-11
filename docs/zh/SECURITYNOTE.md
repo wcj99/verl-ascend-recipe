@@ -44,6 +44,8 @@ echo 2 > /proc/sys/kernel/randomize_va_space
 
 3. **Host内存暂存数据**：内存优化特性`swap_activation`（激活值交换）与`swap_optimizer`（优化器状态交换）会将中间数据暂存于Host页锁定内存。多租户共用主机时，请注意进程与内存的隔离管控，避免敏感中间数据被越权访问。
 
+4. **显存快照反序列化风险**：FSDPTurbo生成的显存快照可能采用[Python pickle](https://docs.python.org/3/library/pickle.html)格式。自带分析工具限制了可加载的对象；若使用其他工具直接反序列化来源不明或被篡改的快照，恶意文件可能在加载时执行任意代码。
+
 ## 运行安全声明
 
 1. 建议用户结合运行资源状况编写训练配置。若配置与资源状况不匹配，如数据集加载内存大小超出内存容量限制、`swap_activation` / `swap_optimizer`的Host内存预留（`mem_fraction_static`）超出主机可用内存、断点写入超出磁盘空间大小等情况，可能引发错误并导致进程意外退出。
