@@ -25,8 +25,9 @@ def chunk_loss_cce_fused(
     vt: int = 4096,
     ignore_index: int = -100,
     seq_chunk_size: int | None = None,
+    store_logits: bool = False,
 ) -> torch.Tensor:
-    """Return the summed cross-entropy without constructing full logits on NPU.
+    """Return the summed cross-entropy with optional caching of NPU projection tiles for backward.
 
     ``hidden_states`` is [B, S, H] or [N, H], ``head_weight`` is the full
     [V, H] classifier weight, and ``shift_labels`` contains the corresponding
@@ -53,6 +54,6 @@ def chunk_loss_cce_fused(
         loss = hidden.new_zeros((), dtype=torch.float32)
         for start in range(0, hidden.shape[0], seq_chunk_size):
             stop = start + seq_chunk_size
-            loss = loss + cce_loss(hidden[start:stop], head_weight, labels[start:stop], vt, ignore_index)
+            loss = loss + cce_loss(hidden[start:stop], head_weight, labels[start:stop], vt, ignore_index, store_logits)
         return loss
-    return cce_loss(hidden, head_weight, labels, vt, ignore_index)
+    return cce_loss(hidden, head_weight, labels, vt, ignore_index, store_logits)

@@ -13,11 +13,14 @@
 # limitations under the License.
 """NPU CCE registration without importing Triton during package initialization."""
 
+import torch
+
 from fsdp_turbo.ops.registry import register_op
 
 
 @register_op('cce_loss', 'npu')
-def cce_loss_npu(hidden_states, head_weight, shift_labels, vocab_tile_size=4096, ignore_index=-100):
+def cce_loss_npu(hidden_states, head_weight, shift_labels, vocab_tile_size=4096, ignore_index=-100, store_logits=False):
     from fsdp_turbo.ops.triton.chunkloss_cce_kernels import ChunkLossCceFused
 
-    return ChunkLossCceFused.apply(hidden_states, head_weight, shift_labels, vocab_tile_size, ignore_index)
+    store_logits = store_logits and torch.is_grad_enabled() and (hidden_states.requires_grad or head_weight.requires_grad)
+    return ChunkLossCceFused.apply(hidden_states, head_weight, shift_labels, vocab_tile_size, ignore_index, store_logits)

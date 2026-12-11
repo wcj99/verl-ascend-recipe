@@ -60,6 +60,7 @@ from transformers.utils.generic import (
 )
 from transformers.utils.import_utils import is_torchdynamo_exporting
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
+from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.rope import rope
 from transformers.vision_utils import (
     get_vision_attention_seqlens,
@@ -82,7 +83,9 @@ class Qwen4MoeTextRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         self.group_size = group_size
-        self.fused = implementation == "ascendc" or (implementation == "ascendc_ungrouped" and group_size is None)
+        if implementation not in ("eager", "ascendc"):
+            raise ValueError("rmsnorm_implementation must be eager or ascendc")
+        self.fused = implementation == "ascendc"
         self._norm_ones = None
         if group_size is not None and hidden_size % group_size != 0:
             raise ValueError(f"hidden_size ({hidden_size}) must be divisible by group_size ({group_size}).")
@@ -560,7 +563,6 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
             recurrent_state = None
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
-        mixed_qkv = mixed_qkv.transpose(1, 2)
 
         z = self.in_proj_z(hidden_states)
         z = z.reshape(batch_size, seq_len, -1, self.head_v_dim)
@@ -572,7 +574,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
             from fsdp_turbo.ops.causal_conv1d import causal_conv1d
 
             mixed_qkv, _ = causal_conv1d(
-                mixed_qkv.transpose(1, 2),
+                mixed_qkv,
                 self.conv1d.weight.squeeze(1).T,
                 self.conv1d.bias,
                 activation=self.activation,
@@ -582,7 +584,7 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
             )
         else:
             mixed_qkv = causal_conv1d_forward(
-                self.conv1d, mixed_qkv, cache, self.layer_idx, activation=self.activation, **kwargs
+                self.conv1d, mixed_qkv.transpose(1, 2), cache, self.layer_idx, activation=self.activation, **kwargs
             ).transpose(1, 2)
 
         query, key, value = torch.split(
@@ -2084,6 +2086,15 @@ class Qwen4MoeVisionPatchMerger(nn.Module):
 def apply_rotary_pos_emb_vision(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if q.device.type == "npu":
+        # Vision packs all tokens into a single sequence: [T, H, D] -> [1, T, H, D].
+        half_dim = cos.shape[-1] // 2
+        half_cos = cos[None, :, None, :half_dim]
+        half_sin = sin[None, :, None, :half_dim]
+        q_embed = rope(q.unsqueeze(0), half_cos, half_sin)
+        k_embed = rope(k.unsqueeze(0), half_cos, half_sin)
+        return q_embed.squeeze(0), k_embed.squeeze(0)
+
     orig_q_dtype = q.dtype
     orig_k_dtype = k.dtype
     q, k = q.float(), k.float()
@@ -2124,13 +2135,18 @@ class Qwen4MoeVisionAttention(nn.Module):
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
 
-        query_states = query_states.transpose(0, 1).unsqueeze(0)
-        key_states = key_states.transpose(0, 1).unsqueeze(0)
-        value_states = value_states.transpose(0, 1).unsqueeze(0)
-
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
+        implementation = self.config._attn_implementation
+        if implementation == "flash_attention_2" and query_states.device.type == "npu":
+            attention_interface = flash_attention_forward
+            query_states, key_states, value_states = (
+                tensor.unsqueeze(0) for tensor in (query_states, key_states, value_states)
+            )
+            kwargs["input_layout"] = "1TND"
+        else:
+            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(implementation, eager_attention_forward)
+            query_states, key_states, value_states = (
+                tensor.transpose(0, 1).unsqueeze(0) for tensor in (query_states, key_states, value_states)
+            )
 
         if is_flash_attention_requested(self.config):
             # Flash Attention: Use cu_seqlens for variable length attention
@@ -2210,6 +2226,7 @@ class Qwen4MoeVisionBlock(GradientCheckpointingLayer):
 
 @auto_docstring
 class Qwen4MoeVisionModel(Qwen4MoePreTrainedModel):
+    _supports_flash_attn = True
     config: Qwen4MoeVisionConfig
     input_modalities = ("image", "video")
     _can_record_outputs = {

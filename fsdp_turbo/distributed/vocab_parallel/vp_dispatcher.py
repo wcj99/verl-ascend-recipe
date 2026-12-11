@@ -55,20 +55,16 @@ def _prepare_lookup(
     shape = input_ids.shape
     plan = getattr(module, "_vp_plan", None)
     inverse = None
-    # Route only distinct IDs on the host mesh. Keep the inverse on the
-    # requesting device so expansion and duplicate gradient sums stay there.
-    weight_device = module.weight.device
+    # Host weights affect only the owner-local gather, not the routing device.
     if plan is not None and plan.dedup:
         keys = input_ids.reshape(-1)
         if module.num_embeddings <= torch.iinfo(torch.int32).max:
             keys = keys.int()
         input_ids, inverse = torch.unique(keys, sorted=True, return_inverse=True)
-    if plan is not None and plan.host_by_cpu:
-        input_ids = input_ids.to(weight_device)
 
     def restore(rows: torch.Tensor) -> torch.Tensor:
         if inverse is not None:
-            rows = _ExpandRows.apply(rows.to(inverse.device), inverse)
+            rows = _ExpandRows.apply(rows, inverse)
         return rows.view(*shape, module.embedding_dim)
 
     vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
@@ -92,8 +88,7 @@ def _prepare_lookup(
     owner_ids = torch.arange(vp_size, device=owners.device)
     send_counts_tensor = (owners.unsqueeze(-1) == owner_ids).sum(dim=0).to(dtype=torch.int64)
     recv_counts_tensor = _exchange_counts(send_counts_tensor, vp_group)
-    send_counts = send_counts_tensor.cpu().tolist()
-    recv_counts = recv_counts_tensor.cpu().tolist()
+    send_counts, recv_counts = torch.stack((send_counts_tensor, recv_counts_tensor)).tolist()
 
     received_ids = alltoallv(sorted_local_ids, vp_group, send_counts, recv_counts)
     local_weight = _local_tensor(module.weight)
