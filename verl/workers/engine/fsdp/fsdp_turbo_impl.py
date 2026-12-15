@@ -22,6 +22,17 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 
+class _Float32LMHead(torch.nn.Linear):
+    """Project the same BF16 parameters as vLLM without rounding the logits to BF16."""
+
+    def forward(self, hidden_states, loss_function=None, labels=None):
+        # Keep FSDPTurbo's chunked loss inside the head's FSDP boundary.
+        if loss_function is not None:
+            return loss_function(hidden_states, self.weight, self.bias, labels)
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
+
+
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _init_device_mesh(self):
@@ -82,8 +93,36 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
+        config = self.model_config.hf_config
+        self._fp32_head = config.model_type == "qwen4_moe" and getattr(config, "head_dtype", None) == "float32"
+        if self._fp32_head:
+            if self.model_config.use_fused_kernels:
+                raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
+            head = module.lm_head
+            if type(head) is not torch.nn.Linear:
+                from fsdp_turbo.models.qwen.qwen4_moe.modeling_qwen4_moe import Qwen4MoeLMHead
+
+                if type(head) is not Qwen4MoeLMHead:
+                    raise ValueError(f"Unsupported Qwen4 FP32 projection: {type(head)}")
+            if head.bias is not None:
+                raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
+            # Keep the parameter object, its state-dict key and optimizer state.
+            module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
+            module.lm_head.weight = head.weight
+            # FSDP wraps both the head and the root; preserve native output dtypes.
+            self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
+
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
+        self._routing = None
+        if self.engine_config.router_replay.mode != "disabled":
+            if self.engine_config.router_replay.mode != "R3" or self._is_cp_enabled() or self.use_ulysses_sp:
+                raise ValueError("FSDP-Turbo routing replay requires R3 with CP=SP=1")
+            if self.model_config.hf_config.model_type != "qwen4_moe" or not self.model_config.use_remove_padding:
+                raise ValueError("FSDP-Turbo R3 requires Qwen4 MoE with remove_padding")
+            from .qwen4_routing import Qwen4Routing
+
+            self._routing = Qwen4Routing(module)
         try:
             self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
         except (TypeError, ValueError):
@@ -110,6 +149,29 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
+
+    def forward_backward_batch(self, data, loss_function, forward_only=False):
+        if self._routing is None:
+            return super().forward_backward_batch(data, loss_function, forward_only)
+        self._routing.begin_replay()
+        try:
+            return super().forward_backward_batch(data, loss_function, forward_only)
+        finally:
+            # Activation checkpointing needs the same routes through backward.
+            self._routing.clear()
+
+    def prepare_model_inputs(self, micro_batch):
+        inputs, output_args = super().prepare_model_inputs(micro_batch)
+        if self._routing is not None:
+            self._routing.prepare(micro_batch, output_args["pad_size"])
+        return inputs, output_args
+
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        if self._fp32_head and getattr(output.logits, "dtype", None) != torch.float32:
+            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
+        if self._routing is not None and self._routing.num_fired != self._routing.num_targets:
+            raise RuntimeError("Qwen4 R3 router count differs from the rollout layer count")
+        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1

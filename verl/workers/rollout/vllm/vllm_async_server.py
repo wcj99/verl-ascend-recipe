@@ -556,7 +556,14 @@ class vLLMHttpServer:
             # releases either lack the feature or under-size the routed-experts host
             # buffer and crash with an IndexError. Fail fast with an actionable message
             # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            # Source builds without release tags may report 0.1.dev. The newer
+            # auxiliary-output connector sizes its storage from the KV groups.
+            if _VLLM_VERSION < version.parse("0.22.0") and not (
+                _VLLM_VERSION.is_devrelease
+                and hasattr(AsyncEngineArgs, "enable_return_routed_experts")
+                and hasattr(AsyncEngineArgs, "__dataclass_fields__")
+                and "aux_output_config" in AsyncEngineArgs.__dataclass_fields__
+            ):
                 raise RuntimeError(
                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
@@ -884,6 +891,8 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+            if routed_experts is None and token_ids and final_res.outputs[0].finish_reason != "abort":
+                raise RuntimeError("vLLM returned no expert IDs for a completed R3 rollout")
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
