@@ -1,0 +1,6 @@
+# For the complete A3 stack follow README.md, including the other three checkouts.
+UPSTREAM=https://github.com/wcj99/verl-ascend-recipe.git
+MODE=pinned_commit
+COMMIT=d5e1f1c8ae927ad2b8871e33e4c9e536caa5f4dc
+PIP_INSTALL=pip install verl@git+https://github.com/wcj99/verl-ascend-recipe.git@d5e1f1c8ae927ad2b8871e33e4c9e536caa5f4dc
+RECIPE_FOLDER=Qwen4-RL
