@@ -1,4 +1,5 @@
 """Check the full Hydra job config, allowing only relocated paths and map order."""
+
 import hashlib
 import json
 import os

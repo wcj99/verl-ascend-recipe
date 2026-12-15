@@ -1,4 +1,5 @@
 """Compare a target environment or the training inputs with the R3 snapshot."""
+
 import argparse
 import hashlib
 import importlib.metadata as metadata
@@ -6,7 +7,6 @@ import importlib.util
 import os
 import platform
 import re
-import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -66,8 +66,17 @@ def check(mode, root):
     for dist in metadata.distributions():
         if dist.name:
             installed.setdefault(normalize(dist.name), set()).add(dist.version)
-    core = {"torch", "torch-npu", "transformers", "ray", "triton", "triton-ascend",
-            "flash-linear-attention-npu-a3", "flash-attn-npu", "setuptools-scm"}
+    core = {
+        "torch",
+        "torch-npu",
+        "transformers",
+        "ray",
+        "triton",
+        "triton-ascend",
+        "flash-linear-attention-npu-a3",
+        "flash-attn-npu",
+        "setuptools-scm",
+    }
     if mode == "inventory":
         for name in sorted(installed.keys() - expected.keys()):
             errors.append(f"Unexpected package: {name}")
@@ -92,6 +101,7 @@ def check(mode, root):
         import torch
         import torch_npu  # noqa: F401
         import vllm_ascend.vllm_ascend_C  # noqa: F401
+
         if torch.npu.device_count() != 16:
             raise SystemExit("Expected 16 visible NPUs")
         devices = {torch.npu.get_device_name(i) for i in range(16)}
