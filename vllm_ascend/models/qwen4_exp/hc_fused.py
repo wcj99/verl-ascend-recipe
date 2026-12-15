@@ -50,7 +50,7 @@ def _in_aclgraph_capture_or_warmup() -> bool:
 
 
 _HC_DECOMPOSED_MAX_ROWS = 256
-_HC_COMPILED_DECODE_MAX_ROWS = 8
+_HC_COMPILED_DECODE_MAX_ROWS = 16
 
 
 def _textgr_decomposed_mix(

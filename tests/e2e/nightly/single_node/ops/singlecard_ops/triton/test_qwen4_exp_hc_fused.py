@@ -102,7 +102,7 @@ def test_compiled_textgr_matches_cann_across_batch_sizes(enable_internal_format,
     compiled = torch.compile(forward, backend="eager", dynamic=True, fullgraph=True)
 
     # Warm up from the larger batch before exercising the decode cutoff.
-    for tokens in (32, 8, 9, 1):
+    for tokens in (32, 8, 9, 12, 16, 17, 1):
         residual = torch.randn((tokens, 8192), device="npu", dtype=torch.bfloat16)
         if not module.use_combine:
             assert_textgr_close(compiled(residual), cann_reference(module, residual))

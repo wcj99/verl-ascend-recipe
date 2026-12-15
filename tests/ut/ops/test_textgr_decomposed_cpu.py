@@ -224,7 +224,9 @@ def test_compiled_textgr_dispatches_by_runtime_rows(previous_block, padded, with
         return dispatch(x, down, up, gate, down, up, gamma, 1e-6, 4, block, injection)
 
     compiled = torch.compile(forward, backend=backend, dynamic=True, fullgraph=True)
-    for rows in [32, 8]:
+    nz_rows = (8, 12, 16)
+    stock_rows = (32, 17)
+    for rows in (*stock_rows, *nz_rows):
         x = torch.ones((rows, 128), dtype=torch.bfloat16)
         combined, mixed, injection = compiled(x)
         expected_residual = x.clone()
@@ -235,14 +237,14 @@ def test_compiled_textgr_dispatches_by_runtime_rows(previous_block, padded, with
         else:
             assert combined.shape == (0,)
         expected_mix = expected_residual[:, :32]
-        if rows == 8 and previous_block and not padded:
+        if rows in nz_rows and previous_block and not padded:
             expected_mix = expected_mix * 0.5
-        torch.testing.assert_close(mixed, expected_mix + (1 if rows == 32 else 2))
+        torch.testing.assert_close(mixed, expected_mix + (1 if rows in stock_rows else 2))
         assert injection.shape == ((rows, 4) if with_gate else (0,))
     assert len(graphs) == 1
-    assert stock.call_count == 1
-    fused_expected = previous_block and not padded
-    assert fused.call_count == int(fused_expected)
-    assert unfused.call_count == 2 * int(previous_block) - int(fused_expected)
-    assert norm.call_count == int(not fused_expected)
-    assert decomposed.call_count == 1
+    assert stock.call_count == len(stock_rows)
+    fused_calls = len(nz_rows) if previous_block and not padded else 0
+    assert fused.call_count == fused_calls
+    assert unfused.call_count == (len(stock_rows) + len(nz_rows)) * int(previous_block) - fused_calls
+    assert norm.call_count == len(nz_rows) - fused_calls
+    assert decomposed.call_count == len(nz_rows)
